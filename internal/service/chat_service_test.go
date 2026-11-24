@@ -126,11 +126,28 @@ func (f *fakeChatRepo) SearchActiveUsers(context.Context, string, int64, int) ([
 	return nil, nil
 }
 
-type fakePresence struct{}
+type fakePresence struct {
+	online map[int64]bool
+	err    error
+	calls  [][]int64
+}
 
-func (fakePresence) SetOnline(context.Context, int64, time.Duration) error { return nil }
-func (fakePresence) SetOffline(context.Context, int64) error               { return nil }
-func (fakePresence) IsOnline(context.Context, int64) (bool, error)         { return false, nil }
+func (*fakePresence) SetOnline(context.Context, int64, time.Duration) error { return nil }
+func (*fakePresence) SetOffline(context.Context, int64) error               { return nil }
+func (p *fakePresence) IsOnline(context.Context, int64) (bool, error) {
+	return false, p.err
+}
+func (p *fakePresence) IsOnlineMany(_ context.Context, userIDs []int64) (map[int64]bool, error) {
+	p.calls = append(p.calls, append([]int64(nil), userIDs...))
+	if p.err != nil {
+		return nil, p.err
+	}
+	result := make(map[int64]bool, len(userIDs))
+	for _, userID := range userIDs {
+		result[userID] = p.online[userID]
+	}
+	return result, nil
+}
 
 type fakeHub struct{ sent int }
 
@@ -138,9 +155,16 @@ func (h *fakeHub) SendToUsers(_ []int64, _ any) { h.sent++ }
 func (*fakeHub) IsOnline(int64) bool            { return false }
 func (*fakeHub) DisconnectUser(int64)           {}
 
+type fakeHubOnline struct {
+	fakeHub
+	online map[int64]bool
+}
+
+func (h *fakeHubOnline) IsOnline(userID int64) bool { return h.online[userID] }
+
 func newChatServiceForTest(repo *fakeChatRepo) (*ChatService, *fakeHub) {
 	hub := &fakeHub{}
-	return NewChatService(repo, fakePresence{}, hub), hub
+	return NewChatService(repo, &fakePresence{}, hub), hub
 }
 
 func TestMessageLimitsAndBroadcast(t *testing.T) {
@@ -165,7 +189,7 @@ func TestBotMessageRejectsWhenUserPendingBudgetIsFull(t *testing.T) {
 		conversation: &model.Conversation{ID: 5}, isMember: true,
 		members: []model.ConversationMember{{UserID: user.ID, User: user}, {UserID: bot.ID, User: bot}},
 	}, pending: MaxPendingBotTasksPerUser}
-	svc := NewChatService(repo, fakePresence{}, &fakeHub{}, NewAIBridge(nil))
+	svc := NewChatService(repo, &fakePresence{}, &fakeHub{}, NewAIBridge(nil))
 	if _, err := svc.SendMessage(context.Background(), user.ID, 5, "问题"); !errors.Is(err, ErrChatCapacity) {
 		t.Fatalf("capacity error = %v, want ErrChatCapacity", err)
 	}
@@ -181,7 +205,7 @@ func TestBotMessageMapsAtomicRepositoryCapacityToChatCapacity(t *testing.T) {
 		conversation: &model.Conversation{ID: 5}, isMember: true,
 		members: []model.ConversationMember{{UserID: user.ID, User: user}, {UserID: bot.ID, User: bot}},
 	}}
-	svc := NewChatService(repo, fakePresence{}, &fakeHub{}, NewAIBridge(nil))
+	svc := NewChatService(repo, &fakePresence{}, &fakeHub{}, NewAIBridge(nil))
 	if _, err := svc.SendMessage(context.Background(), user.ID, 5, "问题"); !errors.Is(err, ErrChatCapacity) {
 		t.Fatalf("capacity error = %v, want ErrChatCapacity", err)
 	}
@@ -223,6 +247,96 @@ func TestConversationSortUsesLastMessageThenFollowedAt(t *testing.T) {
 	}
 }
 
+func previewFor(id, peerID int64, createdAt time.Time) repository.ConversationPreview {
+	return repository.ConversationPreview{
+		Conversation: model.Conversation{ID: id, CreatedAt: createdAt},
+		Members: []model.ConversationMember{
+			{UserID: 2},
+			{UserID: peerID, User: &model.User{ID: peerID, Username: "peer"}},
+		},
+	}
+}
+
+func TestConversationPresenceUsesOneBatchAndKeepsOrder(t *testing.T) {
+	now := time.Now()
+	repo := &fakePreviewChatRepo{
+		fakeChatRepo: &fakeChatRepo{},
+		previews: []repository.ConversationPreview{
+			previewFor(1, 11, now.Add(-2*time.Minute)),
+			previewFor(2, 12, now.Add(-time.Minute)),
+			previewFor(3, 13, now),
+		},
+	}
+	presence := &fakePresence{online: map[int64]bool{11: true, 13: true}}
+	svc := NewChatService(repo, presence, &fakeHub{})
+
+	items, err := svc.ListConversations(context.Background(), 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(presence.calls) != 1 || len(presence.calls[0]) != 3 {
+		t.Fatalf("presence calls=%v, want one batch of three", presence.calls)
+	}
+	gotOrder := []int64{items[0].ID, items[1].ID, items[2].ID}
+	gotOnline := []bool{items[0].Online, items[1].Online, items[2].Online}
+	wantOnline := []bool{true, false, true}
+	for index := range wantOnline {
+		if gotOrder[index] != int64(3-index) || gotOnline[index] != wantOnline[index] {
+			t.Fatalf("order=%v online=%v, want [3 2 1] %v", gotOrder, gotOnline, wantOnline)
+		}
+	}
+}
+
+func TestConversationPresenceSkipsRedisForHubHits(t *testing.T) {
+	repo := &fakePreviewChatRepo{
+		fakeChatRepo: &fakeChatRepo{},
+		previews: []repository.ConversationPreview{
+			previewFor(1, 11, time.Now()),
+			previewFor(2, 12, time.Now().Add(-time.Minute)),
+			previewFor(3, 12, time.Now().Add(-2*time.Minute)),
+		},
+	}
+	presence := &fakePresence{online: map[int64]bool{12: true}}
+	svc := NewChatService(repo, presence, &fakeHubOnline{online: map[int64]bool{11: true}})
+
+	items, err := svc.ListConversations(context.Background(), 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(presence.calls) != 1 || len(presence.calls[0]) != 1 || presence.calls[0][0] != 12 {
+		t.Fatalf("presence calls=%v, want one deduplicated miss", presence.calls)
+	}
+	for _, item := range items {
+		if !item.Online {
+			t.Fatalf("conversation %d should be online: %+v", item.ID, item)
+		}
+	}
+}
+
+func TestConversationPresenceFailureStaysOfflineAndKeepsOrder(t *testing.T) {
+	now := time.Now()
+	repo := &fakePreviewChatRepo{
+		fakeChatRepo: &fakeChatRepo{},
+		previews: []repository.ConversationPreview{
+			previewFor(1, 11, now.Add(-2*time.Minute)),
+			previewFor(2, 12, now.Add(-time.Minute)),
+		},
+	}
+	presence := &fakePresence{online: map[int64]bool{11: true, 12: true}, err: errors.New("redis down")}
+	svc := NewChatService(repo, presence, &fakeHub{})
+
+	items, err := svc.ListConversations(context.Background(), 2)
+	if err != nil {
+		t.Fatalf("list must remain available: %v", err)
+	}
+	if items[0].ID != 2 || items[1].ID != 1 {
+		t.Fatalf("order changed: %d %d", items[0].ID, items[1].ID)
+	}
+	if items[0].Online || items[1].Online {
+		t.Fatal("Redis failure must report peers offline")
+	}
+}
+
 func TestListConversationsUsesBatchPreviewsWhenRepositorySupportsIt(t *testing.T) {
 	peer := &model.User{ID: 8, Username: "friend", Status: model.UserStatusActive}
 	repo := &fakePreviewChatRepo{
@@ -234,7 +348,7 @@ func TestListConversationsUsesBatchPreviewsWhenRepositorySupportsIt(t *testing.T
 			UnreadCount:  3,
 		}},
 	}
-	svc := NewChatService(repo, fakePresence{}, &fakeHub{})
+	svc := NewChatService(repo, &fakePresence{}, &fakeHub{})
 	items, err := svc.ListConversations(context.Background(), 2)
 	if err != nil || len(items) != 1 {
 		t.Fatalf("items=%v err=%v", items, err)

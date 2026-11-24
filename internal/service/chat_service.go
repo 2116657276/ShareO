@@ -88,6 +88,7 @@ type PresenceStore interface {
 	SetOnline(context.Context, int64, time.Duration) error
 	SetOffline(context.Context, int64) error
 	IsOnline(context.Context, int64) (bool, error)
+	IsOnlineMany(context.Context, []int64) (map[int64]bool, error)
 }
 
 type MessageHub interface {
@@ -297,19 +298,21 @@ func (s *ChatService) ListConversations(ctx context.Context, userID int64) ([]Co
 		if err != nil {
 			return nil, err
 		}
-		online := false
 		for _, member := range members {
 			if member.UserID != userID && member.User != nil {
 				conv.Title = member.User.Username
-				online = s.IsUserOnline(ctx, member.UserID)
 				peerIDs = append(peerIDs, member.UserID)
 				break
 			}
 		}
 		result = append(result, ConversationWithMeta{
 			Conversation: conv, LastMessage: lastMessage, Members: members,
-			UnreadCount: unread, Online: online,
+			UnreadCount: unread,
 		})
+	}
+	onlineByUser := s.onlineStatus(ctx, peerIDs)
+	for i := range result {
+		result[i].Online = peerOnline(result[i].Members, userID, onlineByUser)
 	}
 	followedAt, err := s.repo.GetFollowedAt(ctx, userID, peerIDs)
 	if err != nil {
@@ -346,19 +349,21 @@ func (s *ChatService) buildConversationPreviews(ctx context.Context, userID int6
 			lastMessage = &messages[0]
 		}
 		members := preview.Members
-		online := false
 		for _, member := range members {
 			if member.UserID != userID && member.User != nil {
 				conv.Title = member.User.Username
-				online = s.IsUserOnline(ctx, member.UserID)
 				peerIDs = append(peerIDs, member.UserID)
 				break
 			}
 		}
 		result = append(result, ConversationWithMeta{
 			Conversation: conv, LastMessage: lastMessage, Members: members,
-			UnreadCount: preview.UnreadCount, Online: online,
+			UnreadCount: preview.UnreadCount,
 		})
+	}
+	onlineByUser := s.onlineStatus(ctx, peerIDs)
+	for i := range result {
+		result[i].Online = peerOnline(result[i].Members, userID, onlineByUser)
 	}
 	followedAt, err := s.repo.GetFollowedAt(ctx, userID, peerIDs)
 	if err != nil {
@@ -429,6 +434,48 @@ func (s *ChatService) IsUserOnline(ctx context.Context, userID int64) bool {
 	}
 	online, err := s.presence.IsOnline(ctx, userID)
 	return err == nil && online
+}
+
+// onlineStatus checks the local Hub first, then resolves only cache misses in
+// one Redis call. Presence is advisory: a failed lookup must not fail the chat
+// list, so misses stay offline and ordering continues unchanged.
+func (s *ChatService) onlineStatus(ctx context.Context, userIDs []int64) map[int64]bool {
+	online := make(map[int64]bool, len(userIDs))
+	pending := make([]int64, 0, len(userIDs))
+	seen := make(map[int64]struct{}, len(userIDs))
+	for _, userID := range userIDs {
+		if _, ok := seen[userID]; ok {
+			continue
+		}
+		seen[userID] = struct{}{}
+		if s.hub.IsOnline(userID) {
+			online[userID] = true
+			continue
+		}
+		pending = append(pending, userID)
+	}
+	if len(pending) == 0 {
+		return online
+	}
+	fromRedis, err := s.presence.IsOnlineMany(ctx, pending)
+	if err != nil {
+		return online
+	}
+	for userID, value := range fromRedis {
+		if value {
+			online[userID] = true
+		}
+	}
+	return online
+}
+
+func peerOnline(members []model.ConversationMember, userID int64, online map[int64]bool) bool {
+	for _, member := range members {
+		if member.UserID != userID && member.User != nil {
+			return online[member.UserID]
+		}
+	}
+	return false
 }
 
 func (s *ChatService) DisconnectUser(userID int64) { s.hub.DisconnectUser(userID) }

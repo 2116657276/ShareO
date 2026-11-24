@@ -72,7 +72,7 @@ func TestOnlyMessagesToBotPublishTasksAndFailuresDoNotFailSend(t *testing.T) {
 	}
 	publisher := &fakeBotPublisher{calls: make(chan [2]int64, 1), err: errors.New("redis down")}
 	hub := &fakeHub{}
-	svc := NewChatService(repo, fakePresence{}, hub, NewAIBridge(publisher))
+	svc := NewChatService(repo, &fakePresence{}, hub, NewAIBridge(publisher))
 	message, err := svc.SendMessage(context.Background(), user.ID, 5, "问题")
 	if err != nil || message.ID != 99 {
 		t.Fatalf("message=%v err=%v", message, err)
@@ -160,7 +160,7 @@ func TestChatMessageUsesOutboxInsteadOfDirectPublish(t *testing.T) {
 		},
 	}}
 	publisher := &fakeBotPublisher{calls: make(chan [2]int64, 1)}
-	svc := NewChatService(repo, fakePresence{}, &fakeHub{}, NewAIBridge(publisher, repo))
+	svc := NewChatService(repo, &fakePresence{}, &fakeHub{}, NewAIBridge(publisher, repo))
 	if _, err := svc.SendMessage(context.Background(), user.ID, 5, "问题"); err != nil {
 		t.Fatal(err)
 	}
