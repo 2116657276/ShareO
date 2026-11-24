@@ -15,6 +15,7 @@ import argparse
 import hashlib
 import io
 import json
+import math
 import os
 import statistics
 import subprocess
@@ -27,7 +28,6 @@ import httpx
 from PIL import Image, ImageDraw
 from websockets.sync.client import connect
 
-
 workspace = Path(__file__).resolve().parents[1]
 demo_llm_base_url = "http://llm-fixture:8000/v1"
 core_services = ("postgres", "redis", "minio", "app", "ai-service")
@@ -37,7 +37,18 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "phase",
-        choices=["init", "prime", "search", "faults", "presence", "baseline", "all"],
+        choices=[
+            "init",
+            "prime",
+            "search",
+            "faults",
+            "presence",
+            "query-seed",
+            "query-sample",
+            "presence-regression",
+            "baseline",
+            "all",
+        ],
     )
     parser.add_argument("--base-url", default="http://127.0.0.1:18091")
     parser.add_argument("--project-name", default="shareo-orbstack-reliable-20261123")
@@ -49,6 +60,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--redis-service", default="redis")
     parser.add_argument("--presence-command", default="EXISTS")
     parser.add_argument("--requests-per-size", type=int, default=20)
+    parser.add_argument("--label", default="sample")
+    parser.add_argument("--output")
     parser.add_argument(
         "--demo",
         action="store_true",
@@ -58,6 +71,7 @@ def parse_args() -> argparse.Namespace:
 
 
 args = parse_args()
+args.presence_command = args.presence_command.upper()
 base = args.base_url.rstrip("/")
 state_dir = (
     workspace / args.state_dir
@@ -342,6 +356,14 @@ def api(method: str, path: str, token: str | None = None, **kwargs: Any) -> Any:
     return body.get("data")
 
 
+def list_conversations(token: str) -> tuple[int, list[dict[str, Any]]]:
+    response = request("GET", "/api/v1/conversations", token)
+    body = response.json()
+    if body.get("code") != 0:
+        raise AssertionError(f"GET /conversations: {body}")
+    return response.status_code, body.get("data") or []
+
+
 def wait_for(check, *, timeout: float = 120) -> Any:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -388,11 +410,21 @@ def credentials() -> dict[str, str]:
 
 
 def login(username: str) -> str:
-    return api(
-        "POST",
-        "/auth/login",
-        json={"username": username, "password": password()},
-    )["token"]
+    for _ in range(8):
+        response = request(
+            "POST",
+            "/api/v1/auth/login",
+            expect=(200, 429),
+            json={"username": username, "password": password()},
+        )
+        if response.status_code == 429:
+            time.sleep(10)
+            continue
+        body = response.json()
+        if body.get("code") != 0:
+            raise AssertionError(f"POST /auth/login: {body}")
+        return body["data"]["token"]
+    raise AssertionError("POST /auth/login: rate limit did not clear")
 
 
 def register(username: str) -> dict[str, Any]:
@@ -913,6 +945,293 @@ def online_for(conversation: int, token: str) -> bool:
     return any(item["id"] == conversation and item["online"] is True for item in listed)
 
 
+def online_map(token: str) -> dict[int, bool]:
+    return {item["id"]: bool(item["online"]) for item in api("GET", "/conversations", token)}
+
+
+def conversation_shape(listed: list[dict[str, Any]]) -> list[tuple[int, int, Any]]:
+    return [
+        (
+            item["id"],
+            int(item.get("unread_count", 0)),
+            (item.get("last_message") or {}).get("id"),
+        )
+        for item in listed
+    ]
+
+
+def append_jsonl(path: Path, value: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(value, ensure_ascii=False) + "\n")
+
+
+def seed_query_fixtures() -> None:
+    state = load_state()
+    if state.get("query_fixtures"):
+        print("PASS query fixtures already present; reusing existing data", flush=True)
+        return
+    suffix = str(time.time_ns())[-9:]
+    groups: dict[str, Any] = {}
+    for size in (1, 10, 100):
+        name = f"pilot-list-{size}-{suffix}"
+        user = register(name)
+        owner = int(user["user"]["id"])
+        peers = "\n".join(
+            f"({quote_sql(name + '-p' + str(index))}, 'synthetic-unused'),"
+            for index in range(1, size + 1)
+        ).rstrip(",")
+        sql(
+            f"WITH peers AS ("
+            f"INSERT INTO users(username, password_hash) VALUES {peers} RETURNING id"
+            f"), conversations_created AS ("
+            f"INSERT INTO conversations(dm_key) "
+            f"SELECT '{owner}:' || id FROM peers RETURNING id, "
+            f"split_part(dm_key, ':', 2)::bigint AS peer"
+            f"), members_created AS ("
+            f"INSERT INTO conversation_members(conversation_id, user_id) "
+            f"SELECT id, peer FROM conversations_created "
+            f"UNION ALL SELECT id, {owner} FROM conversations_created"
+            f") "
+            f"INSERT INTO messages(conversation_id, sender_id, content) "
+            f"SELECT id, peer, '合成查询基线消息' FROM conversations_created;"
+        )
+        rows = sql(
+            f"SELECT c.id, split_part(c.dm_key, ':', 2)::bigint "
+            f"FROM conversations c WHERE c.dm_key LIKE '{owner}:%' ORDER BY c.id;"
+        )
+        items = [
+            {"conversation_id": int(conversation_id), "peer_id": int(peer_id)}
+            for conversation_id, peer_id in (
+                line.split("|", 1) for line in rows.splitlines() if line
+            )
+        ]
+        token = login(name)
+        status, listed = list_conversations(token)
+        if status != 200 or len(listed) != size:
+            raise AssertionError(f"fixture {size}: HTTP {status}, rows={len(listed)}")
+        expected_order = [int(item["id"]) for item in listed]
+        groups[str(size)] = {
+            "username": name,
+            "owner_id": owner,
+            "items": items,
+            "expected_order": expected_order,
+        }
+        print(f"SEEDED conversations={size} owner={owner}", flush=True)
+    state = load_state()
+    state["query_fixtures"] = {"groups": groups, "seeded_at": time.time()}
+    write_state(state)
+    print(f"PASS seeded fixed query fixtures for {sorted(groups, key=int)}", flush=True)
+
+
+def sample_query(label: str) -> None:
+    state = load_state()
+    fixture = state.get("query_fixtures")
+    if not fixture:
+        raise SystemExit("query fixtures are missing; run query-seed first")
+    output = Path(args.output).resolve() if args.output else None
+    results = []
+    for size in (1, 10, 100):
+        group = fixture["groups"][str(size)]
+        expected_order = [int(value) for value in group["expected_order"]]
+        token = login(group["username"])
+        status, listed = list_conversations(token)
+        if status != 200 or len(listed) != size:
+            raise AssertionError(f"warmup {size}: HTTP {status}, rows={len(listed)}")
+        if [int(item["id"]) for item in listed] != expected_order:
+            raise AssertionError(f"warmup {size}: conversation order changed")
+
+        before_exists = presence_command_calls("EXISTS")
+        before_mget = presence_command_calls("MGET")
+        latencies: list[float] = []
+        window_started = time.perf_counter()
+        for index in range(args.requests_per_size):
+            started = time.perf_counter()
+            status, listed = list_conversations(token)
+            latency_ms = (time.perf_counter() - started) * 1000
+            ids = [int(item["id"]) for item in listed]
+            if status != 200 or len(listed) != size or ids != expected_order:
+                raise AssertionError(
+                    f"{label} {size} request={index}: HTTP {status}, "
+                    f"rows={len(listed)}, order_ok={ids == expected_order}"
+                )
+            latencies.append(latency_ms)
+            if output:
+                append_jsonl(
+                    output,
+                    {
+                        "kind": "request",
+                        "label": label,
+                        "conversations": size,
+                        "request": index,
+                        "status": status,
+                        "count": len(listed),
+                        "order_ok": True,
+                        "latency_ms": round(latency_ms, 3),
+                    },
+                )
+        window_ms = (time.perf_counter() - window_started) * 1000
+        after_exists = presence_command_calls("EXISTS")
+        after_mget = presence_command_calls("MGET")
+        exists_delta = after_exists - before_exists
+        mget_delta = after_mget - before_mget
+        if args.presence_command == "EXISTS":
+            expected_exists = size * args.requests_per_size
+            if exists_delta != expected_exists or mget_delta != 0:
+                raise AssertionError(
+                    f"{label} {size}: EXISTS={exists_delta} MGET={mget_delta}, "
+                    f"want EXISTS={expected_exists} MGET=0"
+                )
+        else:
+            if mget_delta != args.requests_per_size or exists_delta != 0:
+                raise AssertionError(
+                    f"{label} {size}: EXISTS={exists_delta} MGET={mget_delta}, "
+                    f"want EXISTS=0 MGET={args.requests_per_size}"
+                )
+        ordered = sorted(latencies)
+        p95_index = max(0, min(len(ordered) - 1, math.ceil(0.95 * len(ordered)) - 1))
+        row = {
+            "kind": "summary",
+            "label": label,
+            "conversations": size,
+            "redis_exists": exists_delta,
+            "redis_mget": mget_delta,
+            "redis_commands": exists_delta + mget_delta,
+            "samples": len(latencies),
+            "warmup": 1,
+            "window_ms": round(window_ms, 3),
+            "median_ms": round(statistics.median(latencies), 3),
+            "p95_ms": round(ordered[p95_index], 3),
+            "min_ms": round(ordered[0], 3),
+            "max_ms": round(ordered[-1], 3),
+            "status_ok": True,
+            "order_ok": True,
+            "presence_command": args.presence_command,
+        }
+        results.append(row)
+        if output:
+            append_jsonl(output, row)
+        print("QUERY_RESULT " + json.dumps(row, ensure_ascii=False), flush=True)
+    print("QUERY_RESULTS " + json.dumps(results, ensure_ascii=False), flush=True)
+
+
+def open_socket(token: str):
+    return connect(
+        f"{base.replace('http://', 'ws://')}/ws",
+        origin=base,
+        proxy=None,
+        additional_headers={"Authorization": f"Bearer {token}"},
+    )
+
+
+def presence_regression() -> None:
+    suffix = str(time.time_ns())[-9:]
+    owner = register(f"pilot-presence-owner-{suffix}")
+    owner_token = owner["token"]
+    peers = [register(f"pilot-presence-peer-{index}-{suffix}") for index in range(3)]
+    conversations = [
+        api("POST", "/conversations", owner_token, json={"user_id": peer["user"]["id"]})["id"]
+        for peer in peers
+    ]
+    redis_key = f"ws:online:{peers[1]['user']['id']}"
+    sockets: dict[int, Any] = {}
+    command = args.presence_command.lower()
+    acl_changed = False
+    try:
+        redis_write("SET", redis_key, str(int(time.time())), "EX", "120")
+        sockets[0] = open_socket(peers[0]["token"])
+        wait_for(lambda: online_map(owner_token).get(conversations[0]) is True, timeout=10)
+        wait_for(lambda: online_map(owner_token).get(conversations[1]) is True, timeout=10)
+
+        before = presence_command_calls(args.presence_command)
+        listed = api("GET", "/conversations", owner_token)
+        after = presence_command_calls(args.presence_command)
+        if len(listed) != 3:
+            raise AssertionError(f"presence fixture returned {len(listed)} conversations")
+        by_id = {item["id"]: item for item in listed}
+        if by_id[conversations[0]]["online"] is not True:
+            raise AssertionError(f"hub peer is offline: {by_id[conversations[0]]}")
+        if by_id[conversations[1]]["online"] is not True:
+            raise AssertionError(f"redis peer is offline: {by_id[conversations[1]]}")
+        if by_id[conversations[2]]["online"] is not False:
+            raise AssertionError(f"missing peer is online: {by_id[conversations[2]]}")
+        expected_commands = 2 if args.presence_command == "EXISTS" else 1
+        if after - before != expected_commands:
+            raise AssertionError(
+                f"mixed presence used {after - before} {args.presence_command} commands, "
+                f"want {expected_commands}"
+            )
+        order_before = [int(item["id"]) for item in listed]
+        shape_before = conversation_shape(listed)
+        print(
+            f"PASS presence mixed hub+redis+offline "
+            f"redis_{command}={after - before} order_ok=true",
+            flush=True,
+        )
+
+        sockets[1] = open_socket(peers[1]["token"])
+        sockets[2] = open_socket(peers[2]["token"])
+        wait_for(
+            lambda: all(online_map(owner_token).get(conversation) for conversation in conversations),
+            timeout=10,
+        )
+        before = presence_command_calls(args.presence_command)
+        api("GET", "/conversations", owner_token)
+        after = presence_command_calls(args.presence_command)
+        if after - before != 0:
+            raise AssertionError(
+                f"all-hub list used {after - before} {args.presence_command} commands"
+            )
+        print("PASS all peers resolved from local hub with zero Redis presence commands", flush=True)
+
+        for index in (1, 2):
+            sockets.pop(index).close()
+        wait_for(lambda: online_map(owner_token).get(conversations[2]) is False, timeout=10)
+        redis_write("SET", redis_key, str(int(time.time())), "EX", "120")
+        wait_for(lambda: online_map(owner_token).get(conversations[1]) is True, timeout=5)
+        print("PASS WebSocket disconnect clears local presence; Redis peer remains online", flush=True)
+
+        listed = api("GET", "/conversations", owner_token)
+        order_before = [int(item["id"]) for item in listed]
+        shape_before = conversation_shape(listed)
+        acl_changed = True
+        assert redis("ACL", "SETUSER", "default", "-" + command) == "OK"
+        try:
+            status, failed = list_conversations(owner_token)
+            failed_by_id = {item["id"]: item for item in failed}
+            if status != 200:
+                raise AssertionError(f"presence failure returned HTTP {status}")
+            if [int(item["id"]) for item in failed] != order_before:
+                raise AssertionError("presence failure changed conversation order")
+            if conversation_shape(failed) != shape_before:
+                raise AssertionError("presence failure changed unread/last-message fields")
+            if failed_by_id[conversations[0]]["online"] is not True:
+                raise AssertionError("Hub peer went offline during Redis failure")
+            if failed_by_id[conversations[1]]["online"] is not False:
+                raise AssertionError("Redis peer did not degrade offline")
+            if failed_by_id[conversations[2]]["online"] is not False:
+                raise AssertionError("missing peer became online during Redis failure")
+            print(
+                "PASS Redis command failure keeps HTTP 200, hub peer online, "
+                "unresolved peers offline and order/metadata stable",
+                flush=True,
+            )
+        finally:
+            assert redis("ACL", "SETUSER", "default", "+" + command) == "OK"
+            acl_changed = False
+        recovered = api("GET", "/conversations", owner_token)
+        recovered_by_id = {item["id"]: item for item in recovered}
+        if recovered_by_id[conversations[1]]["online"] is not True:
+            raise AssertionError("Redis peer did not recover after ACL restoration")
+        print("PASS presence recovered after ACL restoration", flush=True)
+    finally:
+        if acl_changed:
+            redis("ACL", "SETUSER", "default", "+" + command)
+        for socket in sockets.values():
+            socket.close()
+        redis_write("DEL", redis_key)
+
+
 def baseline() -> None:
     results = []
     for size in (1, 10, 100):
@@ -985,6 +1304,12 @@ def main() -> None:
             faults()
         if args.phase in ("presence", "all"):
             presence()
+        if args.phase == "query-seed":
+            seed_query_fixtures()
+        if args.phase == "query-sample":
+            sample_query(args.label)
+        if args.phase == "presence-regression":
+            presence_regression()
         if args.phase in ("baseline", "all"):
             baseline()
     finally:
