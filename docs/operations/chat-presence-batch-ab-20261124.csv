@@ -1,0 +1,10 @@
+label,conversations,redis_exists,redis_mget,redis_commands,samples,warmup,window_ms,median_ms,p95_ms,min_ms,max_ms,status_ok,order_ok,presence_command
+a1,1,20,0,20,20,1,58.175,2.246,4.002,1.930,8.477,true,true,EXISTS
+a1,10,200,0,200,20,1,60.075,2.311,4.906,1.927,6.969,true,true,EXISTS
+a1,100,2000,0,2000,20,1,222.813,10.654,13.887,7.927,14.083,true,true,EXISTS
+b,1,0,20,20,20,1,62.316,2.551,5.735,1.761,6.558,true,true,MGET
+b,10,0,20,20,20,1,64.032,2.543,4.865,1.896,9.758,true,true,MGET
+b,100,0,20,20,20,1,192.278,8.044,13.840,6.199,14.640,true,true,MGET
+a2,1,20,0,20,20,1,43.913,1.699,4.086,1.390,5.369,true,true,EXISTS
+a2,10,200,0,200,20,1,61.539,2.412,4.418,2.024,5.219,true,true,EXISTS
+a2,100,2000,0,2000,20,1,219.542,10.418,13.703,7.718,13.902,true,true,EXISTS
