@@ -18,6 +18,8 @@ A 的 `EXISTS` 次数随会话数线性增长，B 在三个规模都固定为每
 - 基线 A：`698307b03b544a3350edb6a333e662488b1ba0fa`。
 - 候选 B：`b3b5f949deeb36107e5b12f528dac50655c03b18`，只改 presence 相关
   5 个文件，未带入原型分支的其他文档或脚本回退。
+- 采样改造：`91fc13798b87531cc7e71a610c0d8c0b87b3148e`；本记录初版：
+  `5d7df346c68bfbcd5c5345bfee0b79b0e4b863d7`。
 - A 镜像：`shareo-presence-ab-20261124-app:a-698307b`，
   `sha256:de82ae91c08f6c22bd912efa4fd12bc165c143fbe4504c24de2ec5690bf1c79d`，
   创建于 `2026-11-23T22:16:13+08:00`。
@@ -112,13 +114,17 @@ Redis ACL 在 `finally` 中恢复。
 ```sh
 STATE=.local/shareo/shareo-orbstack-presence-ab-20261124
 E=$STATE/.env
-COMPOSE="docker --context orbstack compose --project-name shareo-orbstack-presence-ab-20261124 --env-file $E -f deploy/compose.orbstack.yaml"
+dc() {
+  docker --context orbstack compose \
+    --project-name shareo-orbstack-presence-ab-20261124 \
+    --env-file "$E" -f deploy/compose.orbstack.yaml "$@"
+}
 
 # 1. 复制 deploy/env.orbstack.example 到 $E，设置 18093、卷前缀和独立镜像标签；
 #    用 openssl rand 生成凭据，保持 0600。此处不展开任何凭据值。
 
 # 2. 启动隔离栈（保留卷）
-$COMPOSE up -d --wait postgres redis minio app
+dc up -d --wait postgres redis minio app
 
 # 3. 只造数一次
 python3 scripts/orbstack_smoke.py query-seed \
@@ -133,8 +139,9 @@ python3 scripts/orbstack_smoke.py query-sample \
 
 # 5. 只重建 app 切到 B，切回 A 后跑 A2；每次都核对 app 镜像和
 #    PostgreSQL/Redis 容器 ID 未变化
-SHAREO_ORBSTACK_APP_IMAGE=shareo-presence-ab-20261124-app:b-b3b5f94 \
-  $COMPOSE up -d --no-deps --force-recreate --wait app
+export SHAREO_ORBSTACK_APP_IMAGE=shareo-presence-ab-20261124-app:b-b3b5f94
+dc up -d --no-deps --force-recreate --wait app
+unset SHAREO_ORBSTACK_APP_IMAGE
 python3 scripts/orbstack_smoke.py query-sample \
   --base-url http://127.0.0.1:18093 \
   --project-name shareo-orbstack-presence-ab-20261124 \
@@ -147,7 +154,7 @@ python3 scripts/orbstack_smoke.py presence-regression \
   --presence-command MGET
 
 # 7. 停止本轮服务，保留全部卷；不要执行 down -v
-$COMPOSE stop
+dc stop
 ```
 
 ## 验证结果与边界
