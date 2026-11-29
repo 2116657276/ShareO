@@ -167,3 +167,21 @@ def test_runtime_internal_token_env_and_state_dir_fallback(monkeypatch, tmp_path
     (state_dir / "internal-token").write_text("file-token\n", encoding="utf-8")
     monkeypatch.setenv("SHAREO_LOCAL_STATE_DIR", str(state_dir))
     assert eval_ai._runtime_internal_token() == "file-token"
+
+
+def test_verify_post_approved_uses_internal_visibility_contract(monkeypatch):
+    monkeypatch.setattr(eval_ai, "_runtime_internal_token", lambda: "test")
+    outcomes = iter((200, 404, 401))
+
+    def respond(request):
+        assert request.url.path == "/internal/posts/42/index-payload"
+        assert request.headers["X-Internal-Token"] == "test"
+        return eval_ai.httpx.Response(next(outcomes), json={"data": {"post_id": 42}})
+
+    with eval_ai.httpx.Client(
+        base_url="http://shareo.test", transport=eval_ai.httpx.MockTransport(respond)
+    ) as client:
+        assert eval_ai._verify_post_approved(client, 42)
+        assert not eval_ai._verify_post_approved(client, 42)
+        with pytest.raises(eval_ai.httpx.HTTPStatusError):
+            eval_ai._verify_post_approved(client, 42)
