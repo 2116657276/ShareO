@@ -150,7 +150,8 @@ def evaluate(
                     values["no_match"].append(1.0 if not ids else 0.0)
                 values["latency_ms"].append(latency)
                 query_row["modes"][mode] = {
-                    "post_ids": ids, "latency_ms": latency,
+                    "post_ids": ids,
+                    "latency_ms": latency,
                     "missed_relevant_post_ids": sorted(relevant - set(ids[:5])),
                 }
             rows.append(query_row)

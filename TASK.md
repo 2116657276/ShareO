@@ -170,6 +170,12 @@ Docker、Docker Compose 和 OrbStack 在上述改进完成、适用检查通过�
 
 本计划不改变 ShareO 的产品范围：继续保留 Go 业务单体、Python AI 派生服务、PostgreSQL/pgvector、Redis Streams、SSR 前端和受限只读 Agent；不新增群聊、转帖、写入型 Agent、外部工具、多 Agent 或生产级高可用承诺。
 
+## 2026-11-29 OrbStack 实验收口
+
+- [x] 纳入在线状态 Redis 批量读，以及搜贴正例 Recall@5 和 RAG 引用核验修正。
+- [x] 完成 Worker 两个重启窗口和既有故障的补充复验。
+- 会话最新消息 SQL、Worker 调度和搜贴排序沿用原实现。对照取舍与合成数据的复测范围见 [OrbStack 实测](docs/operations/shareo-evidence-20261129.md)。
+
 ## 2026-11-23 首轮优化与 OrbStack 试跑
 
 - [x] 完成启动、认证、Bot 恢复和会话查询的只读评审，结论见 [工程审查](docs/REVIEW.md#2026-11-23-只读评审)。

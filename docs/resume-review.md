@@ -8,6 +8,8 @@ ShareO 适合表述为“AI 原生社区后端与多模态 RAG 工程项目”�
 
 简历、项目介绍和面试讲解应优先强调事务 outbox、Redis Streams 的恢复语义、图文向量索引、Go 最终可见性复核、引用安全、质量评测和故障降级；受限 Agent 工具调用与 LangGraph 状态图放在增强能力中说明。不得把项目描述成“自主 Agent 平台”“多 Agent 系统”或“生产级通用智能体”。当前证据目录的最新报告运行 `20260808T151704Z` 使用本机 47 条语料和真实 Provider，工作区为 dirty；该报告的机器质量门禁通过，AI judge 仍有 10 条答案需要人工复核，不能替代干净提交复评或人工评分。当前结果和证据边界见 [`docs/evidence/final-freeze/README.md`](evidence/final-freeze/README.md)。
 
+2026 年 11 月的 Go 投递指标以两项 OrbStack 实测为主。100 个合成会话、20 次顺序请求内，在线状态 Redis 命令由 2,000 次降至 20 次。固定响应下，在回复落库前和落库后未 ACK 两个窗口分别强制重启，任务各恢复 10/10，20 个来源各保存一条回复，最终无 pending。真实模型的合成题结果与未采用的优化见 [OrbStack 实测](operations/shareo-evidence-20261129.md)。
+
 ## 已由代码和测试支持的能力
 
 | 简历可用表述 | 主要事实依据 |

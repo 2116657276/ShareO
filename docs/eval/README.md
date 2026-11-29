@@ -55,6 +55,10 @@ Agent 记录来源命中率、完整来源覆盖率、引用 precision、必需/
 
 证据目录最新报告运行是 `20260808T151704Z`：RAG 机器完整来源覆盖率 `0.9333`、引用精度 `0.9000`、P95 `5.13s`；Agent 机器完整来源覆盖率 `0.9722`、引用精度 `0.9583`、P95 `8.17s`。AI judge RAG 平均 `4.1667`/最低 `1`、Agent 平均 `4.8056`/最低 `1`，共 10 条进入 [人工复核交接包](../evidence/final-freeze/ai-judge-human-handoff.json)，质量门禁因此保持未通过。该运行使用 v1 RAG/Agent 数据集；完整结果见 [质量汇总](../evidence/final-freeze/quality-summary.json)、[延迟汇总](../evidence/final-freeze/latency-summary.json)、[运行清单](../evidence/final-freeze/run-manifest.json) 和 [保留运行记录](../evidence/final-freeze/retained-runs.json)。`retained-runs.json` 的权威运行指针尚未与该最新报告收口。
 
+## 2026-11 OrbStack 合成语料复测
+
+搜贴报告新增有相关帖查询的 Recall@5，原有汇总仍保留。RAG 引用通过 Go 内部已审核帖子读取接口核验。运行评测时需要注入所测隔离栈的有效内部令牌（`SHAREO_INTERNAL_TOKEN` 或 `SHAREO_AI_INTERNAL_TOKEN`），并配置对应的 Go 地址。内部接口返回 404 表示帖子不可见；认证失败按评测运行错误处理。匿名详情可访问性单独核验。复测口径见 [OrbStack 实测](../operations/shareo-evidence-20261129.md)。
+
 ## 运行规则
 
 - 只使用当前 47 条帖子对应的本机集合，不回退到旧文件。
