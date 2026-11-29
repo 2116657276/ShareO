@@ -116,12 +116,14 @@ func (r *ChatRepo) ListConversationPreviews(ctx context.Context, userID int64) (
 	}
 
 	var lastMessages []model.Message
-	latest := r.db.WithContext(ctx).Table("conversations AS c").Select("latest.*").
-		Joins(`JOIN LATERAL (
+	latest := r.db.WithContext(ctx).Model(&model.Message{}).Table(`(
+		SELECT latest.* FROM conversations AS c
+		JOIN LATERAL (
 			SELECT m.* FROM messages AS m WHERE m.conversation_id = c.id ORDER BY m.id DESC LIMIT 1
-		) AS latest ON true`).
-		Where("c.id IN ?", conversationIDs)
-	if err := latest.Preload("Sender").Find(&lastMessages).Error; err != nil {
+		) AS latest ON true
+		WHERE c.id IN ?
+	) AS latest`, conversationIDs)
+	if err := latest.Joins("Sender").Find(&lastMessages).Error; err != nil {
 		return nil, err
 	}
 	lastByConversation := make(map[int64]*model.Message, len(lastMessages))
