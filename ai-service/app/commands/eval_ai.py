@@ -443,15 +443,18 @@ def _verify_post_accessible(client: httpx.Client, post_id: int) -> bool:
 
 
 def _verify_post_approved(client: httpx.Client, post_id: int) -> bool:
-    """Check that a post is approved and not deleted."""
-    try:
-        resp = client.get(f"/api/v1/posts/{post_id}")
-        if resp.status_code != 200:
-            return False
-        data = resp.json().get("data", {})
-        return data.get("status") == "approved" and data.get("is_deleted") == 0
-    except Exception:
+    """Use Go's approved index view. The public DTO omits review state."""
+    token = _runtime_internal_token()
+    if not token:
+        raise RuntimeError("An internal token is required to verify RAG citations")
+    response = client.get(
+        f"/internal/posts/{post_id}/index-payload",
+        headers={"X-Internal-Token": token},
+    )
+    if response.status_code == 404:
         return False
+    response.raise_for_status()
+    return response.json().get("data", {}).get("post_id") == post_id
 
 
 def _percentile(values: list[float], fraction: float) -> float:

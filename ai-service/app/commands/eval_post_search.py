@@ -90,6 +90,7 @@ def evaluate(
     metrics = {
         mode: {
             "recall_5": [],
+            "positive_recall_5": [],
             "mrr": [],
             "ndcg_5": [],
             "precision_3": [],
@@ -138,19 +139,29 @@ def evaluate(
                 latency = (time.perf_counter() - started) * 1000
                 ids = _ids(mode, response.json())
                 values = metrics[mode]
-                values["recall_5"].append(recall_at(ids, relevant, 5))
+                recall = recall_at(ids, relevant, 5)
+                values["recall_5"].append(recall)
+                if relevant:
+                    values["positive_recall_5"].append(recall)
                 values["mrr"].append(reciprocal_rank(ids, relevant))
                 values["ndcg_5"].append(ndcg_at(ids, grades, 5))
                 values["precision_3"].append(precision_at(ids, relevant, 3))
                 if item.get("expect_no_results", False):
                     values["no_match"].append(1.0 if not ids else 0.0)
                 values["latency_ms"].append(latency)
-                query_row["modes"][mode] = {"post_ids": ids, "latency_ms": latency}
+                query_row["modes"][mode] = {
+                    "post_ids": ids, "latency_ms": latency,
+                    "missed_relevant_post_ids": sorted(relevant - set(ids[:5])),
+                }
             rows.append(query_row)
     report: dict[str, Any] = {"queries": len(queries), "results": rows}
     for mode, values in metrics.items():
         no_match = values["no_match"]
+        positive_recall = values["positive_recall_5"]
         report[mode] = {
+            "positive_recall_5": statistics.fmean(positive_recall) if positive_recall else None,
+            "positive_queries": len(positive_recall),
+            "no_result_queries": len(no_match),
             "recall_5": statistics.fmean(values["recall_5"]),
             "mrr": statistics.fmean(values["mrr"]),
             "ndcg_5": statistics.fmean(values["ndcg_5"]),
