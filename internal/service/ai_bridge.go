@@ -19,10 +19,11 @@ type AIBridge struct {
 	outbox    BotTaskOutboxRepository
 	startOnce sync.Once
 	notifyCh  chan struct{}
+	stopped   chan struct{}
 }
 
 func NewAIBridge(publisher BotTaskPublisher, outboxes ...BotTaskOutboxRepository) *AIBridge {
-	bridge := &AIBridge{publisher: publisher, notifyCh: make(chan struct{}, 1)}
+	bridge := &AIBridge{publisher: publisher, notifyCh: make(chan struct{}, 1), stopped: make(chan struct{})}
 	if len(outboxes) > 0 {
 		bridge.outbox = outboxes[0]
 	}
@@ -57,12 +58,13 @@ func (b *AIBridge) Notify() {
 // Start replays pending tasks immediately and then polls at a low frequency.
 // The application intentionally runs one bridge per Go process, matching the
 // single-worker runtime boundary documented for this project.
-func (b *AIBridge) Start(ctx context.Context) {
+func (b *AIBridge) Start(ctx context.Context) <-chan struct{} {
 	if b == nil || b.publisher == nil || b.outbox == nil {
-		return
+		return nil
 	}
 	b.startOnce.Do(func() {
 		go func() {
+			defer close(b.stopped)
 			b.publishPending(ctx)
 			ticker := time.NewTicker(2 * time.Second)
 			defer ticker.Stop()
@@ -78,15 +80,21 @@ func (b *AIBridge) Start(ctx context.Context) {
 			}
 		}()
 	})
+	return b.stopped
 }
 
 func (b *AIBridge) publishPending(ctx context.Context) {
 	tasks, err := b.outbox.ListPendingBotTasks(ctx, 20)
 	if err != nil {
-		slog.Warn("bot outbox scan failed", "err", err)
+		if ctx.Err() == nil {
+			slog.Warn("bot outbox scan failed", "err", err)
+		}
 		return
 	}
 	for _, task := range tasks {
+		if ctx.Err() != nil {
+			return
+		}
 		publishCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 		err := b.publisher.PublishBotTask(publishCtx, task.ConversationID, task.MessageID)
 		cancel()

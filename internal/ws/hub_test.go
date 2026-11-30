@@ -1,8 +1,16 @@
 package ws
 
 import (
+	"math/rand"
+	"net/http"
+	"net/http/httptest"
+	"runtime"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/gorilla/websocket"
 )
 
 func TestHubRegisterAndUnregister(t *testing.T) {
@@ -60,4 +68,108 @@ func eventually(t *testing.T, condition func() bool) {
 		time.Sleep(time.Millisecond)
 	}
 	t.Fatal("condition did not become true")
+}
+
+func TestHubConcurrentLifecycleNoGoroutineLeak(t *testing.T) {
+	const connections = 100
+	baseline := runtime.NumGoroutine()
+	hub := NewHub()
+	t.Cleanup(hub.Stop)
+	var closed atomic.Int32
+	ready := make(chan struct{}, connections)
+	upgrader := websocket.Upgrader{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		NewClient(hub, conn, 1, nil, func(int64) { closed.Add(1) }).Start()
+		ready <- struct{}{}
+	}))
+	t.Cleanup(server.Close)
+	url := "ws" + strings.TrimPrefix(server.URL, "http")
+	type dialResult struct {
+		conn *websocket.Conn
+		err  error
+	}
+	dials := make(chan dialResult, connections)
+	for i := 0; i < connections; i++ {
+		go func() {
+			conn, response, err := websocket.DefaultDialer.Dial(url, nil)
+			if err != nil && response != nil {
+				_ = response.Body.Close()
+			}
+			dials <- dialResult{conn, err}
+		}()
+	}
+	var clients []*websocket.Conn
+	for i := 0; i < connections; i++ {
+		result := <-dials
+		if result.err != nil {
+			t.Errorf("dial: %v", result.err)
+			continue
+		}
+		clients = append(clients, result.conn)
+		t.Cleanup(func() { _ = result.conn.Close() })
+	}
+	if len(clients) != connections {
+		t.FailNow()
+	}
+	for i := 0; i < connections; i++ {
+		select {
+		case <-ready:
+		case <-time.After(time.Second):
+			t.Fatal("WS registration timed out")
+		}
+	}
+	hub.SendToUsers([]int64{1}, "probe")
+	for _, c := range clients {
+		_ = c.SetReadDeadline(time.Now().Add(time.Second))
+		_, payload, err := c.ReadMessage()
+		if err != nil || string(payload) != `"probe"` {
+			t.Fatalf("broadcast = %q, err=%v", payload, err)
+		}
+	}
+	started := time.Now()
+	for _, index := range rand.New(rand.NewSource(20261130)).Perm(connections)[:connections/2] {
+		c := clients[index]
+		if err := c.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""), time.Now().Add(time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		_ = c.Close()
+	}
+	eventually(t, func() bool { return closed.Load() == connections/2 })
+	stopped := make(chan struct{})
+	go func() {
+		hub.Stop()
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+	case <-time.After(time.Until(started.Add(time.Second))):
+		t.Fatal("Hub did not finish before the 1s deadline")
+	}
+	for _, c := range clients {
+		_ = c.Close()
+	}
+	server.Close()
+	if hub.IsOnline(1) || closed.Load() != connections {
+		t.Fatalf("hub state: online=%t closed=%d", hub.IsOnline(1), closed.Load())
+	}
+	for {
+		count := runtime.NumGoroutine()
+		stacks := make([]byte, 512<<10)
+		n := runtime.Stack(stacks, true)
+		wsStack := strings.Contains(string(stacks[:n]), "internal/ws.(*Client).readPump") ||
+			strings.Contains(string(stacks[:n]), "internal/ws.(*Client).writePump") ||
+			strings.Contains(string(stacks[:n]), "internal/ws.(*Hub).run(")
+		if count == baseline && !wsStack {
+			t.Logf("connections=%d baseline=%d final=%d delta=0 elapsed=%s", connections, baseline, count, time.Since(started))
+			break
+		}
+		if time.Since(started) >= time.Second {
+			t.Fatalf("goroutines before=%d after=%d, active WS stack=%t", baseline, count, wsStack)
+		}
+		time.Sleep(time.Millisecond)
+	}
 }

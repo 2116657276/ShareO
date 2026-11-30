@@ -27,13 +27,15 @@ const (
 
 // Client represents a single WebSocket connection.
 type Client struct {
-	hub       *Hub
-	conn      *websocket.Conn
-	userID    int64
-	send      chan []byte
-	onPulse   func(int64)
-	onClose   func(int64)
-	closeOnce sync.Once
+	hub        *Hub
+	conn       *websocket.Conn
+	userID     int64
+	send       chan []byte
+	done       chan struct{}
+	presenceMu sync.Mutex
+	onPulse    func(int64)
+	onClose    func(int64)
+	closeOnce  sync.Once
 }
 
 // NewClient wraps an upgraded WebSocket connection as a Client.
@@ -43,6 +45,7 @@ func NewClient(hub *Hub, conn *websocket.Conn, userID int64, onPulse, onClose fu
 		conn:    conn,
 		userID:  userID,
 		send:    make(chan []byte, sendBufSize),
+		done:    make(chan struct{}),
 		onPulse: onPulse,
 		onClose: onClose,
 	}
@@ -81,13 +84,17 @@ func (c *Client) writePump() {
 		c.shutdown()
 	}()
 
+	c.pulse()
 	for {
 		select {
-		case message, ok := <-c.send:
-			if !ok {
-				c.conn.WriteMessage(websocket.CloseMessage, []byte{})
-				return
-			}
+		case <-c.done:
+			return
+		default:
+		}
+		select {
+		case <-c.done:
+			return
+		case message := <-c.send:
 			c.conn.SetWriteDeadline(time.Now().Add(writeWait))
 			if err := c.conn.WriteMessage(websocket.TextMessage, message); err != nil {
 				return
@@ -98,10 +105,21 @@ func (c *Client) writePump() {
 			if err := c.conn.WriteMessage(websocket.PingMessage, nil); err != nil {
 				return
 			}
-			if c.onPulse != nil {
-				c.onPulse(c.userID)
-			}
+			c.pulse()
 		}
+	}
+}
+
+func (c *Client) pulse() {
+	if c.onPulse == nil {
+		return
+	}
+	c.presenceMu.Lock()
+	defer c.presenceMu.Unlock()
+	select {
+	case <-c.done:
+	default:
+		c.onPulse(c.userID)
 	}
 }
 
@@ -112,11 +130,16 @@ func (c *Client) Close() {
 
 func (c *Client) shutdown() {
 	c.closeOnce.Do(func() {
+		if c.done != nil {
+			close(c.done)
+		}
 		c.hub.Unregister(c)
 		if c.conn != nil {
 			_ = c.conn.Close()
 		}
 		if c.onClose != nil {
+			c.presenceMu.Lock()
+			defer c.presenceMu.Unlock()
 			c.onClose(c.userID)
 		}
 	})
@@ -124,7 +147,5 @@ func (c *Client) shutdown() {
 
 // Start launches the read and write goroutines. Blocks until the client registers.
 func (c *Client) Start() {
-	c.hub.Register(c)
-	go c.writePump()
-	go c.readPump()
+	c.hub.registerClient(c, true)
 }

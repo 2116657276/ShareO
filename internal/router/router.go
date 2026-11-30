@@ -17,6 +17,11 @@ import (
 )
 
 func SetupRouter(trustedOrigins ...string) *gin.Engine {
+	r, _ := SetupRouterWithLifecycle(context.Background(), trustedOrigins...)
+	return r
+}
+
+func SetupRouterWithLifecycle(ctx context.Context, trustedOrigins ...string) (*gin.Engine, func()) {
 	r := gin.New()
 	if os.Getenv("SHAREO_DISABLE_ACCESS_LOG") != "true" {
 		r.Use(gin.Logger())
@@ -50,8 +55,10 @@ func SetupRouter(trustedOrigins ...string) *gin.Engine {
 	chatRepo := repository.NewChatRepo(repository.DB)
 	presence := repository.NewRedisPresenceStore()
 	aiBridge := service.NewAIBridge(queue.New(repository.RDB), chatRepo)
+	bridgeCtx, stopBridge := context.WithCancel(ctx)
+	var bridgeStopped <-chan struct{}
 	if repository.DB != nil {
-		aiBridge.Start(context.Background())
+		bridgeStopped = aiBridge.Start(bridgeCtx)
 	}
 	chatSvc := service.NewChatService(chatRepo, presence, hub, aiBridge)
 	chatH := handler.NewChatHandler(chatSvc, hub, trustedOrigins)
@@ -214,5 +221,11 @@ func SetupRouter(trustedOrigins ...string) *gin.Engine {
 		adminWeb.GET("/logs", adminH.LogsPage)
 	}
 
-	return r
+	return r, func() {
+		hub.Stop()
+		stopBridge()
+		if bridgeStopped != nil {
+			<-bridgeStopped
+		}
+	}
 }

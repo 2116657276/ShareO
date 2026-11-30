@@ -87,7 +87,6 @@ func (h *ChatHandler) ServeWS(c *gin.Context) {
 	}
 	client := ws.NewClient(h.hub, conn, claims.UserID, pulse, offline)
 	client.Start()
-	pulse(claims.UserID)
 }
 
 func (h *ChatHandler) ListConversations(c *gin.Context) {

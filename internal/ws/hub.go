@@ -11,55 +11,118 @@ import (
 type Hub struct {
 	mu       sync.RWMutex
 	conns    map[int64]map[*Client]bool // userID → set of connections
-	register chan *Client
+	register chan registration
+	pumps    sync.WaitGroup
 
 	// stop signals the Hub to shut down.
 	stop     chan struct{}
 	stopOnce sync.Once
+	stopped  chan struct{}
+}
+
+type registration struct {
+	client     *Client
+	startPumps bool
+	registered chan struct{}
 }
 
 // NewHub creates and starts a Hub. The Hub runs until Stop is called.
 func NewHub() *Hub {
 	h := &Hub{
 		conns:    make(map[int64]map[*Client]bool),
-		register: make(chan *Client, 64),
+		register: make(chan registration),
 		stop:     make(chan struct{}),
+		stopped:  make(chan struct{}),
 	}
 	go h.run()
 	return h
 }
 
-// run is the Hub's main loop. It processes register/unregister requests.
+// run serializes registration and shutdown so no pumps can be added once
+// shutdown begins waiting for them.
 func (h *Hub) run() {
+	defer close(h.stopped)
 	for {
 		select {
-		case client := <-h.register:
-			h.mu.Lock()
-			if h.conns[client.userID] == nil {
-				h.conns[client.userID] = make(map[*Client]bool)
-			}
-			h.conns[client.userID][client] = true
-			h.mu.Unlock()
-
+		case req := <-h.register:
+			h.addClient(req)
 		case <-h.stop:
-			// Close all connections
-			h.mu.Lock()
-			for _, clients := range h.conns {
-				for c := range clients {
-					if c.conn != nil {
-						_ = c.conn.Close()
-					}
-				}
-			}
-			h.mu.Unlock()
+			h.closeClients()
 			return
 		}
 	}
 }
 
+func (h *Hub) addClient(req registration) {
+	defer close(req.registered)
+	c := req.client
+	h.mu.Lock()
+	select {
+	case <-c.done:
+		h.mu.Unlock()
+		return
+	default:
+	}
+	if h.conns[c.userID] == nil {
+		h.conns[c.userID] = make(map[*Client]bool)
+	}
+	h.conns[c.userID][c] = true
+	h.mu.Unlock()
+
+	if req.startPumps {
+		h.pumps.Add(2)
+		go func() {
+			defer h.pumps.Done()
+			c.readPump()
+		}()
+		go func() {
+			defer h.pumps.Done()
+			c.writePump()
+		}()
+	}
+}
+
+func (h *Hub) closeClients() {
+	h.mu.RLock()
+	var active []*Client
+	for _, clients := range h.conns {
+		for c := range clients {
+			active = append(active, c)
+		}
+	}
+	h.mu.RUnlock()
+
+	var closing sync.WaitGroup
+	for _, c := range active {
+		closing.Add(1)
+		go func() {
+			defer closing.Done()
+			c.Close()
+		}()
+	}
+	closing.Wait()
+	h.pumps.Wait()
+}
+
 // Register adds a client to the Hub once its WS handshake is complete.
 func (h *Hub) Register(c *Client) {
-	h.register <- c
+	h.registerClient(c, false)
+}
+
+func (h *Hub) registerClient(c *Client, startPumps bool) {
+	req := registration{client: c, startPumps: startPumps, registered: make(chan struct{})}
+	select {
+	case <-h.stop:
+		c.Close()
+		return
+	default:
+	}
+	select {
+	case h.register <- req:
+		<-req.registered
+	case <-h.stop:
+		c.Close()
+	}
 }
 
 // Unregister removes a client from the Hub (called when connection closes).
@@ -112,6 +175,7 @@ func (h *Hub) IsOnline(userID int64) bool {
 // Stop shuts down the Hub and closes all connections.
 func (h *Hub) Stop() {
 	h.stopOnce.Do(func() { close(h.stop) })
+	<-h.stopped
 }
 
 // DisconnectUser closes every active connection for a user. It is used when a

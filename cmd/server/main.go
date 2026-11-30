@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"html/template"
 	"log"
@@ -103,9 +104,13 @@ func main() {
 	if err := initWithRetry("MinIO", func() error { return upload.Init(cfg.MinIO) }); err != nil {
 		log.Fatalf("Failed to init MinIO: %v", err)
 	}
-	cleanupCtx, stopCleanup := context.WithCancel(context.Background())
-	defer stopCleanup()
-	go runUploadArtifactCleanup(cleanupCtx, repository.NewUploadArtifactRepo())
+	appCtx, cancelApp := context.WithCancel(context.Background())
+	defer cancelApp()
+	cleanupStopped := make(chan struct{})
+	go func() {
+		defer close(cleanupStopped)
+		runUploadArtifactCleanup(appCtx, repository.NewUploadArtifactRepo())
+	}()
 
 	// Init JWT
 	jwt.Init(cfg.JWT.Secret, cfg.JWT.ExpireHours)
@@ -114,7 +119,7 @@ func main() {
 	repository.InitLoginCache(cfg.JWT.LoginCacheTTLMin)
 
 	// Setup router with custom functions
-	r := router.SetupRouter(cfg.Server.TrustedOrigins...)
+	r, routerShutdown := router.SetupRouterWithLifecycle(appCtx, cfg.Server.TrustedOrigins...)
 	r.SetFuncMap(template.FuncMap{
 		"sub": func(a, b int) int { return a - b },
 		"add": func(a, b int) int { return a + b },
@@ -181,28 +186,59 @@ func main() {
 		log.Fatal(err)
 	}
 
-	go func() {
-		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			log.Fatalf("Server failed: %v", err)
+	quit, stopSignals := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stopSignals()
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- srv.ListenAndServe() }()
+	failed := false
+	select {
+	case <-quit.Done():
+	case err := <-serveErr:
+		if !errors.Is(err, http.ErrServerClosed) {
+			slog.Error("server failed", "err", err)
+			failed = true
 		}
-	}()
-
-	quit := make(chan os.Signal, 1)
-	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
-	<-quit
-	slog.Info("shutting down server...")
+	}
+	started := time.Now()
+	slog.Info("shutting down server")
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if err := srv.Shutdown(ctx); err != nil {
-		log.Fatalf("Server forced to shutdown: %v", err)
+		slog.Error("HTTP shutdown failed", "err", err)
+		if closeErr := srv.Close(); closeErr != nil {
+			slog.Warn("HTTP close failed", "err", closeErr)
+		}
+		failed = true
 	}
+	routerShutdown()
+	cancelApp()
+	<-cleanupStopped
 	if pprofSrv != nil {
 		if err := pprofSrv.Shutdown(ctx); err != nil {
-			slog.Warn("pprof shutdown failed", "err", err)
+			slog.Error("pprof shutdown failed", "err", err)
+			if closeErr := pprofSrv.Close(); closeErr != nil {
+				slog.Warn("pprof close failed", "err", closeErr)
+			}
+			failed = true
 		}
 	}
-	slog.Info("server exited")
+	sqlDB, err := repository.DB.DB()
+	if err == nil {
+		err = sqlDB.Close()
+	}
+	if err != nil {
+		slog.Error("PostgreSQL close failed", "err", err)
+		failed = true
+	}
+	if err := repository.RDB.Close(); err != nil {
+		slog.Error("Redis close failed", "err", err)
+		failed = true
+	}
+	slog.Info("server exited", "elapsed_ms", float64(time.Since(started))/float64(time.Millisecond))
+	if failed {
+		os.Exit(1)
+	}
 }
 
 func newHTTPServer(addr string, handler http.Handler) *http.Server {
