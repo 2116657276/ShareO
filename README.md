@@ -75,7 +75,7 @@ make up
 
 ### OrbStack 隔离试跑
 
-启动配置、健康检查和停止步骤见 [运行手册](docs/operations/runbook.md#orbstack-隔离试跑)。试跑覆盖空库初始化、审核检索、私聊推送和 Bot 故障恢复。100 个合成会话、20 次顺序请求的对照中，在线状态查询由 2,000 次 Redis EXISTS 降至 20 次 MGET。固定响应下，Worker 在两类重启窗口各恢复 10/10 项任务，20 项均只保存一条回复。采样条件、逐项记录和真实模型的独立语料试验见 [OrbStack 实测](docs/operations/shareo-evidence-20261129.md)。 定点修复的候选、压测方案和门槛判定见 [2026-11-30 专项实测](docs/operations/shareo-evidence-20261130.md)。
+启动配置、健康检查和停止步骤见 [运行手册](docs/operations/runbook.md#orbstack-隔离试跑)。试跑覆盖空库初始化、审核检索、私聊推送和 Bot 故障恢复。100 个合成会话、20 次顺序请求的对照中，在线状态查询由 2,000 次 Redis EXISTS 降至 20 次 MGET。固定响应下，Worker 在两类重启窗口各恢复 10/10 项任务，20 项均只保存一条回复。采样条件、逐项记录和真实模型的独立语料试验见 [OrbStack 实测](docs/operations/shareo-evidence-20261129.md)。 洁净环境 k6 A/B/A 联合验收未通过。 [2026-11-30 专项实测](docs/operations/shareo-evidence-20261130.md#洁净环境-k6-aba-验收)
 
 ### 验证
 

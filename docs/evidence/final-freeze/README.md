@@ -2,7 +2,7 @@
 
 > 归档属性：只读历史证据快照，不是当前运行状态或发布通过证明。最新状态和待执行计划见 [`TASK.md`](../../../TASK.md)；稳定设计和当前边界见 [`docs/REVIEW.md`](../../REVIEW.md)。除非重新运行并更新权威指针，否则本目录数字只用于追溯。
 
-2026-11-24 至 11-29 的合成数据容器复测另见 [OrbStack 实测](../../operations/shareo-evidence-20261129.md)。
+2026-11-24 至 11-29 的合成数据容器复测另见 [OrbStack 实测](../../operations/shareo-evidence-20261129.md)。11 月 30 日洁净 k6 A/B/A 联合验收未通过，停机和竞态等独立检查见专项记录。Final Freeze 权威运行指针沿用原记录。 [定点修复专项证据](../../operations/shareo-evidence-20261130.md#洁净环境-k6-aba-验收)
 
 本目录保存 ShareO 历史本机自动化测试的脱敏汇总。统一入口为：
 
