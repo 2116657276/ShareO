@@ -173,3 +173,46 @@ func TestChatMessageUsesOutboxInsteadOfDirectPublish(t *testing.T) {
 	case <-time.After(50 * time.Millisecond):
 	}
 }
+
+type notifiedOutbox struct {
+	fakeBotOutbox
+	scans   chan struct{}
+	pending chan model.BotTaskOutbox
+}
+
+func (o *notifiedOutbox) ListPendingBotTasks(context.Context, int) ([]model.BotTaskOutbox, error) {
+	select {
+	case task := <-o.pending:
+		o.tasks = append(o.tasks, task)
+	default:
+	}
+	select {
+	case o.scans <- struct{}{}:
+	default:
+	}
+	return o.fakeBotOutbox.ListPendingBotTasks(context.Background(), 20)
+}
+
+func TestBotOutboxNotifyPublishesBeforeTicker(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	outbox := &notifiedOutbox{scans: make(chan struct{}, 1), pending: make(chan model.BotTaskOutbox, 1)}
+	publisher := &fakeBotPublisher{calls: make(chan [2]int64, 1)}
+	bridge := NewAIBridge(publisher, outbox)
+	bridge.Start(ctx)
+	select {
+	case <-outbox.scans:
+	case <-time.After(time.Second):
+		t.Fatal("startup scan did not run")
+	}
+	outbox.pending <- model.BotTaskOutbox{ID: 7, ConversationID: 5, MessageID: 99, Status: "pending"}
+	bridge.Notify()
+	select {
+	case call := <-publisher.calls:
+		if call != [2]int64{5, 99} {
+			t.Fatalf("unexpected publish: %v", call)
+		}
+	case <-time.After(200 * time.Millisecond):
+		t.Fatal("notification did not publish within 200ms")
+	}
+}

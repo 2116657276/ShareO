@@ -183,7 +183,8 @@ func (s *ChatService) SendMessage(ctx context.Context, senderID, convID int64, c
 		}
 	}
 	var createErr error
-	if outboxRepo, ok := s.repo.(BotTaskOutboxRepository); ok && s.aiBridge != nil {
+	outboxRepo, usesOutbox := s.repo.(BotTaskOutboxRepository)
+	if usesOutbox && s.aiBridge != nil {
 		createErr = outboxRepo.CreateMessageWithBotTask(ctx, message, enqueueBotTask)
 	} else {
 		createErr = s.repo.CreateMessage(ctx, message)
@@ -210,7 +211,9 @@ func (s *ChatService) SendMessage(ctx context.Context, senderID, convID int64, c
 		return message, nil
 	}
 	if enqueueBotTask {
-		if _, ok := s.repo.(BotTaskOutboxRepository); !ok {
+		if usesOutbox {
+			s.aiBridge.Notify()
+		} else {
 			s.aiBridge.PublishBotTask(convID, message.ID)
 		}
 	}
@@ -337,16 +340,13 @@ func (s *ChatService) ListConversations(ctx context.Context, userID int64) ([]Co
 func (s *ChatService) buildConversationPreviews(ctx context.Context, userID int64, previews []repository.ConversationPreview) ([]ConversationWithMeta, error) {
 	result := make([]ConversationWithMeta, 0, len(previews))
 	peerIDs := make([]int64, 0, len(previews))
-	for _, preview := range previews {
+	var lastMessages []model.Message
+	var messageIndices []int
+	for i, preview := range previews {
 		conv := preview.Conversation
-		lastMessage := preview.LastMessage
-		if lastMessage != nil {
-			message := *lastMessage
-			messages := []model.Message{message}
-			if err := s.sanitizeMessageCitations(ctx, messages); err != nil {
-				return nil, err
-			}
-			lastMessage = &messages[0]
+		if preview.LastMessage != nil {
+			lastMessages = append(lastMessages, *preview.LastMessage)
+			messageIndices = append(messageIndices, i)
 		}
 		members := preview.Members
 		for _, member := range members {
@@ -357,9 +357,17 @@ func (s *ChatService) buildConversationPreviews(ctx context.Context, userID int6
 			}
 		}
 		result = append(result, ConversationWithMeta{
-			Conversation: conv, LastMessage: lastMessage, Members: members,
+			Conversation: conv, Members: members,
 			UnreadCount: preview.UnreadCount,
 		})
+	}
+	if len(lastMessages) > 0 {
+		if err := s.sanitizeMessageCitations(ctx, lastMessages); err != nil {
+			return nil, err
+		}
+		for i, index := range messageIndices {
+			result[index].LastMessage = &lastMessages[i]
+		}
 	}
 	onlineByUser := s.onlineStatus(ctx, peerIDs)
 	for i := range result {

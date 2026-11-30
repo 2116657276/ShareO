@@ -73,6 +73,8 @@ func (r *ChatRepo) GetConversation(ctx context.Context, convID int64) (*model.Co
 	return &conv, nil
 }
 
+const maxListedConversations = 200
+
 func (r *ChatRepo) ListConversations(ctx context.Context, userID int64) ([]model.Conversation, error) {
 	var conversations []model.Conversation
 	err := r.db.WithContext(ctx).
@@ -81,6 +83,7 @@ func (r *ChatRepo) ListConversations(ctx context.Context, userID int64) ([]model
 		Joins("JOIN conversation_members cm ON cm.conversation_id = c.id").
 		Where("cm.user_id = ?", userID).
 		Order("c.updated_at DESC, c.id DESC").
+		Limit(maxListedConversations).
 		Scan(&conversations).Error
 	return conversations, err
 }

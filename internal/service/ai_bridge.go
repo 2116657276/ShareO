@@ -18,10 +18,11 @@ type AIBridge struct {
 	publisher BotTaskPublisher
 	outbox    BotTaskOutboxRepository
 	startOnce sync.Once
+	notifyCh  chan struct{}
 }
 
 func NewAIBridge(publisher BotTaskPublisher, outboxes ...BotTaskOutboxRepository) *AIBridge {
-	bridge := &AIBridge{publisher: publisher}
+	bridge := &AIBridge{publisher: publisher, notifyCh: make(chan struct{}, 1)}
 	if len(outboxes) > 0 {
 		bridge.outbox = outboxes[0]
 	}
@@ -42,6 +43,17 @@ func (b *AIBridge) PublishBotTask(conversationID, messageID int64) {
 	}()
 }
 
+// Notify wakes the outbox publisher without blocking the message writer.
+func (b *AIBridge) Notify() {
+	if b == nil || b.notifyCh == nil {
+		return
+	}
+	select {
+	case b.notifyCh <- struct{}{}:
+	default:
+	}
+}
+
 // Start replays pending tasks immediately and then polls at a low frequency.
 // The application intentionally runs one bridge per Go process, matching the
 // single-worker runtime boundary documented for this project.
@@ -58,6 +70,8 @@ func (b *AIBridge) Start(ctx context.Context) {
 				select {
 				case <-ctx.Done():
 					return
+				case <-b.notifyCh:
+					b.publishPending(ctx)
 				case <-ticker.C:
 					b.publishPending(ctx)
 				}

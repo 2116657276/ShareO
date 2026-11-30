@@ -14,21 +14,22 @@ import (
 )
 
 type fakeChatRepo struct {
-	conversation  *model.Conversation
-	isMember      bool
-	unread        int64
-	validatedIDs  []int64
-	createdMsg    *model.Message
-	markReadErr   error
-	requestedPage [3]int64
-	members       []model.ConversationMember
-	recent        []model.Message
-	visible       map[int64]struct{}
-	messages      []model.Message
-	messageByID   *model.Message
-	botReply      *model.Message
-	botCreated    bool
-	followedAt    map[int64]time.Time
+	conversation    *model.Conversation
+	isMember        bool
+	unread          int64
+	validatedIDs    []int64
+	createdMsg      *model.Message
+	markReadErr     error
+	requestedPage   [3]int64
+	members         []model.ConversationMember
+	recent          []model.Message
+	visible         map[int64]struct{}
+	visibilityCalls int
+	messages        []model.Message
+	messageByID     *model.Message
+	botReply        *model.Message
+	botCreated      bool
+	followedAt      map[int64]time.Time
 }
 
 type fakeBudgetChatRepo struct {
@@ -100,6 +101,7 @@ func (f *fakeChatRepo) CreateBotReply(_ context.Context, _, _ int64, content str
 	return &model.Message{ID: 100, Content: content}, true, nil
 }
 func (f *fakeChatRepo) VisiblePostIDs(context.Context, []int64) (map[int64]struct{}, error) {
+	f.visibilityCalls++
 	return f.visible, nil
 }
 func (f *fakeChatRepo) GetMessages(_ context.Context, _ int64, before, after int64, limit int) ([]model.Message, error) {
@@ -521,5 +523,40 @@ func TestAgentTraceValidationRejectsUnknownToolAndAcceptsBoundedStep(t *testing.
 	}
 	if err := validateBotReplyMeta(invalid); !errors.Is(err, ErrChatInvalid) {
 		t.Fatalf("invalid provider count error=%v", err)
+	}
+}
+
+func TestConversationPreviewCitationsAreSanitizedInOneBatch(t *testing.T) {
+	meta := `{"citations":[{"post_id":1},{"post_id":2}]}`
+	repo := &fakePreviewChatRepo{
+		fakeChatRepo: &fakeChatRepo{visible: map[int64]struct{}{1: {}}},
+		previews: []repository.ConversationPreview{
+			{Conversation: model.Conversation{ID: 1}, LastMessage: &model.Message{ID: 11, Meta: &meta}},
+			{Conversation: model.Conversation{ID: 2}},
+			{Conversation: model.Conversation{ID: 3}, LastMessage: &model.Message{ID: 13, Meta: &meta}},
+		},
+	}
+	svc := NewChatService(repo, &fakePresence{}, &fakeHub{})
+	items, err := svc.ListConversations(context.Background(), 8)
+	if err != nil || len(items) != 3 || repo.visibilityCalls != 1 {
+		t.Fatalf("items=%v, visible calls=%d, err=%v", items, repo.visibilityCalls, err)
+	}
+	for _, item := range items {
+		if item.ID == 2 {
+			if item.LastMessage != nil {
+				t.Fatal("empty conversation gained a message")
+			}
+			continue
+		}
+		if item.LastMessage == nil || item.LastMessage.ID != 10+item.ID {
+			t.Fatalf("wrong message for conversation %d: %v", item.ID, item.LastMessage)
+		}
+		var filtered model.MessageMeta
+		if err := json.Unmarshal([]byte(*item.LastMessage.Meta), &filtered); err != nil {
+			t.Fatal(err)
+		}
+		if len(filtered.Citations) != 1 || filtered.Citations[0].PostID != 1 {
+			t.Fatalf("unexpected citations: %v", filtered.Citations)
+		}
 	}
 }
