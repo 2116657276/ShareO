@@ -176,6 +176,10 @@ func main() {
 
 	// Graceful shutdown with signal handling
 	srv := newHTTPServer(addr, protectedHandler)
+	pprofSrv, err := startPprof(os.Getenv("SHAREO_PPROF_ADDR"))
+	if err != nil {
+		log.Fatal(err)
+	}
 
 	go func() {
 		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
@@ -192,6 +196,11 @@ func main() {
 	defer cancel()
 	if err := srv.Shutdown(ctx); err != nil {
 		log.Fatalf("Server forced to shutdown: %v", err)
+	}
+	if pprofSrv != nil {
+		if err := pprofSrv.Shutdown(ctx); err != nil {
+			slog.Warn("pprof shutdown failed", "err", err)
+		}
 	}
 	slog.Info("server exited")
 }
