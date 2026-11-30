@@ -1,0 +1,20 @@
+services:
+  app:
+    cpus: "2.0"
+    mem_limit: 512m
+    environment:
+      SHAREO_CONFIG: /app/config.bench.yaml
+      SHAREO_COOKIE_SECURE: "false"
+      SHAREO_DISABLE_ACCESS_LOG: "true"
+      SHAREO_PPROF_ADDR: ${SHAREO_PPROF_ADDR:-}
+    volumes:
+      - ./config.orbstack.bench.yaml:/app/config.bench.yaml:ro
+  postgres:
+    cpus: "2.0"
+    mem_limit: 1g
+  redis:
+    cpus: "1.0"
+    mem_limit: 256m
+  minio:
+    cpus: "0.5"
+    mem_limit: 256m

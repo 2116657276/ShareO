@@ -3,6 +3,7 @@ package router
 import (
 	"context"
 	"net/http"
+	"os"
 	"time"
 
 	"github.com/gin-contrib/gzip"
@@ -16,7 +17,11 @@ import (
 )
 
 func SetupRouter(trustedOrigins ...string) *gin.Engine {
-	r := gin.Default()
+	r := gin.New()
+	if os.Getenv("SHAREO_DISABLE_ACCESS_LOG") != "true" {
+		r.Use(gin.Logger())
+	}
+	r.Use(gin.Recovery())
 	// The native runtime has no implicit reverse proxy. Do not trust
 	// X-Forwarded-For from direct clients; deployments must opt in explicitly.
 	_ = r.SetTrustedProxies(nil)

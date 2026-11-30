@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"os"
 
 	"github.com/gin-gonic/gin"
 	"github.com/zhoujianlin/ShareO/internal/pkg/jwt"
@@ -12,6 +13,17 @@ import (
 	"github.com/zhoujianlin/ShareO/internal/repository"
 	"github.com/zhoujianlin/ShareO/internal/service"
 )
+
+func cookieSecure() bool {
+	switch os.Getenv("SHAREO_COOKIE_SECURE") {
+	case "false", "0":
+		return false
+	case "true", "1":
+		return true
+	default:
+		return gin.Mode() == gin.ReleaseMode
+	}
+}
 
 type AuthHandler struct {
 	svc          *service.AuthService
@@ -61,7 +73,7 @@ func (h *AuthHandler) Register(c *gin.Context) {
 		Path:     "/",
 		MaxAge:   int(jwt.ExpireDuration().Seconds()),
 		HttpOnly: true,
-		Secure:   gin.Mode() == gin.ReleaseMode,
+		Secure:   cookieSecure(),
 		SameSite: http.SameSiteLaxMode,
 	})
 	response.Success(c, resp)
@@ -96,7 +108,7 @@ func (h *AuthHandler) Login(c *gin.Context) {
 		Path:     "/",
 		MaxAge:   int(jwt.ExpireDuration().Seconds()),
 		HttpOnly: true,
-		Secure:   gin.Mode() == gin.ReleaseMode,
+		Secure:   cookieSecure(),
 		SameSite: http.SameSiteLaxMode,
 	})
 	response.Success(c, resp)
@@ -122,7 +134,7 @@ func (h *AuthHandler) Logout(c *gin.Context) {
 		Path:     "/",
 		MaxAge:   -1,
 		HttpOnly: true,
-		Secure:   gin.Mode() == gin.ReleaseMode,
+		Secure:   cookieSecure(),
 		SameSite: http.SameSiteLaxMode,
 	})
 	response.Success(c, nil)
@@ -194,7 +206,7 @@ func (h *AuthHandler) WebLogin(c *gin.Context) {
 		Path:     "/",
 		MaxAge:   int(jwt.ExpireDuration().Seconds()),
 		HttpOnly: true,
-		Secure:   gin.Mode() == gin.ReleaseMode,
+		Secure:   cookieSecure(),
 		SameSite: http.SameSiteLaxMode,
 	})
 	if resp.User.Role == "admin" {
@@ -229,7 +241,7 @@ func (h *AuthHandler) WebRegister(c *gin.Context) {
 		Path:     "/",
 		MaxAge:   int(jwt.ExpireDuration().Seconds()),
 		HttpOnly: true,
-		Secure:   gin.Mode() == gin.ReleaseMode,
+		Secure:   cookieSecure(),
 		SameSite: http.SameSiteLaxMode,
 	})
 	c.Redirect(http.StatusFound, "/home")
@@ -300,7 +312,7 @@ func (h *AuthHandler) WebLogout(c *gin.Context) {
 		Path:     "/",
 		MaxAge:   -1,
 		HttpOnly: true,
-		Secure:   gin.Mode() == gin.ReleaseMode,
+		Secure:   cookieSecure(),
 		SameSite: http.SameSiteLaxMode,
 	})
 	c.Redirect(http.StatusFound, "/login")
@@ -352,7 +364,7 @@ func (h *AuthHandler) WebChangePassword(c *gin.Context) {
 	// Force re-login: clear cookie and redirect
 	http.SetCookie(c.Writer, &http.Cookie{
 		Name: "token", Value: "", Path: "/", MaxAge: -1,
-		HttpOnly: true, Secure: gin.Mode() == gin.ReleaseMode, SameSite: http.SameSiteLaxMode,
+		HttpOnly: true, Secure: cookieSecure(), SameSite: http.SameSiteLaxMode,
 	})
 	c.Redirect(http.StatusFound, "/login?message="+url.QueryEscape("密码已修改，请重新登录"))
 }
