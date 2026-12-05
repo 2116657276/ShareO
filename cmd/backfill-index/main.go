@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"time"
 
 	"github.com/zhoujianlin/ShareO/internal/config"
 	"github.com/zhoujianlin/ShareO/internal/pkg/queue"
@@ -20,9 +21,14 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	if err := repository.InitDB(cfg.Database, cfg.Server.Mode); err != nil {
+	connectCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	pool, err := repository.OpenDB(connectCtx, cfg.Database)
+	cancel()
+	if err != nil {
 		log.Fatal(err)
 	}
+	defer pool.Close()
+	repository.DB = pool
 	if err := repository.InitRedis(cfg.Redis); err != nil {
 		log.Fatal(err)
 	}

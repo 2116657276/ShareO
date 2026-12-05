@@ -1298,7 +1298,7 @@ def archive_previous_evidence() -> None:
         "ai-judge-human-handoff.json",
         "dataset-support-audit.json",
         "browser-smoke.json",
-        "resume-audit-summary.json",
+        "evidence-audit-summary.json",
     ):
         source = EVIDENCE_DIR / name
         if source.exists():
@@ -1363,13 +1363,7 @@ def main() -> int:
         ("local-stack", ["make", "test-local-stack"]),
         ("api", ["make", "test-api"]),
     ):
-        command_env = env
-        if label == "check":
-            # The current evidence is replaced at the end of this run. Keep
-            # the engineering checks, but do not fail on the previous run's
-            # three-round/fingerprint assertions before new evidence exists.
-            command_env = env | {"SHAREO_SKIP_CURRENT_EVIDENCE": "1"}
-        run_command(label, command, raw_dir, command_env, results)
+        run_command(label, command, raw_dir, env, results)
 
     post_output = raw_dir / "post-search.json"
     image_output = raw_dir / "image-search-local.json"
@@ -1594,7 +1588,7 @@ def main() -> int:
             {
                 "label": "browser-smoke",
                 "status": "not_run",
-                "reason": "未请求浏览器自动化；resume-audit 会显式传入 --browser-smoke。",
+                "reason": "未请求浏览器自动化。可用 make evidence-audit BROWSER_SMOKE=1 启用。",
             }
         )
 
@@ -1701,7 +1695,7 @@ def main() -> int:
         ),
     }
     write_json(
-        EVIDENCE_DIR / "resume-audit-summary.json",
+        EVIDENCE_DIR / "evidence-audit-summary.json",
         {
             "run_id": run_id,
             "method": "three_repeated_real_provider_rounds",
@@ -1729,11 +1723,11 @@ def main() -> int:
     )
     results.append(
         {
-            "label": "resume-quality-gate",
+            "label": "evidence-quality-gate",
             "status": "pass" if strict_quality_passed else "fail",
             "reason": "三轮 AI 评测、来源支持审计、源码指纹和浏览器 smoke 均满足严格门禁。"
             if strict_quality_passed
-            else "至少一项严格简历级门禁未通过；详见逐轮结果和人工交接包。",
+            else "至少一项评测证据门禁未通过，详见逐轮结果和人工复核记录。",
         }
     )
     quality = {

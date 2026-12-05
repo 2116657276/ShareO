@@ -17,7 +17,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/gin-gonic/gin"
 	"github.com/zhoujianlin/ShareO/internal/config"
 	"github.com/zhoujianlin/ShareO/internal/middleware"
 	"github.com/zhoujianlin/ShareO/internal/pkg/jwt"
@@ -78,10 +77,6 @@ func main() {
 		log.Fatalf("Failed to load config: %v", err)
 	}
 
-	// Set Gin mode
-	gin.SetMode(cfg.Server.Mode)
-
-	// Init structured logger
 	var slogHandler slog.Handler
 	if cfg.Server.Mode == "release" {
 		slogHandler = slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo})
@@ -90,10 +85,19 @@ func main() {
 	}
 	slog.SetDefault(slog.New(slogHandler))
 
-	// Init PostgreSQL
-	if err := initWithRetry("PostgreSQL", func() error { return repository.InitDB(cfg.Database, cfg.Server.Mode) }); err != nil {
+	// The server owns the pool until handlers and workers have stopped.
+	if err := initWithRetry("PostgreSQL", func() error {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		pool, err := repository.OpenDB(ctx, cfg.Database)
+		if err == nil {
+			repository.DB = pool
+		}
+		return err
+	}); err != nil {
 		log.Fatalf("Failed to init PostgreSQL: %v", err)
 	}
+	pool := repository.DB
 
 	// Init Redis
 	if err := initWithRetry("Redis", func() error { return repository.InitRedis(cfg.Redis) }); err != nil {
@@ -119,8 +123,7 @@ func main() {
 	repository.InitLoginCache(cfg.JWT.LoginCacheTTLMin)
 
 	// Setup router with custom functions
-	r, routerShutdown := router.SetupRouterWithLifecycle(appCtx, cfg.Server.TrustedOrigins...)
-	r.SetFuncMap(template.FuncMap{
+	templateFuncs := template.FuncMap{
 		"sub": func(a, b int) int { return a - b },
 		"add": func(a, b int) int { return a + b },
 		"iterate": func(n int) []int {
@@ -143,7 +146,7 @@ func main() {
 			// Ensure URL uses medium size: /posts/original/ → /posts/medium/, /posts/thumb/ → /posts/medium/
 			return anyToMediumRE.ReplaceAllString(url, "/posts/medium/")
 		},
-	})
+	}
 
 	// Collect all HTML templates (Go filepath.Glob does not support **).
 	rootFiles, _ := filepath.Glob("web/templates/*.html")
@@ -153,17 +156,15 @@ func main() {
 		log.Fatal("no templates found in web/templates/ — check working directory")
 	}
 
-	// Reload templates after setting func map
-	r.LoadHTMLFiles(allTemplates...)
+	templates, err := template.New("").Funcs(templateFuncs).ParseFiles(allTemplates...)
+	if err != nil {
+		log.Fatalf("Failed to load templates: %v", err)
+	}
+	r, routerShutdown := router.SetupRouterWithLifecycle(appCtx, cfg.Server.Mode, templates, cfg.Server.TrustedOrigins...)
 	protectedHandler, err := middleware.CrossOriginProtection(r, cfg.Server.TrustedOrigins)
 	if err != nil {
 		log.Fatalf("Failed to configure cross-origin protection: %v", err)
 	}
-
-	// Health check
-	r.GET("/healthz", func(c *gin.Context) {
-		c.JSON(http.StatusOK, gin.H{"status": "ok", "service": "ShareO"})
-	})
 
 	addr := net.JoinHostPort(cfg.Server.Host, strconv.Itoa(cfg.Server.Port))
 	slog.Info("ShareO server starting", "addr", addr, "mode", cfg.Server.Mode)
@@ -223,14 +224,7 @@ func main() {
 			failed = true
 		}
 	}
-	sqlDB, err := repository.DB.DB()
-	if err == nil {
-		err = sqlDB.Close()
-	}
-	if err != nil {
-		slog.Error("PostgreSQL close failed", "err", err)
-		failed = true
-	}
+	pool.Close()
 	if err := repository.RDB.Close(); err != nil {
 		slog.Error("Redis close failed", "err", err)
 		failed = true

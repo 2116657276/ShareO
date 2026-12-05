@@ -1,6 +1,6 @@
 # API 参考
 
-> 路由事实源：`internal/router/router.go` 与 `ai-service/app/main.py`。本文件只维护稳定接口契约；当前范围和证据边界见 [`docs/REVIEW.md`](../REVIEW.md)。
+> 路由事实源：`internal/router/router.go` 与 `ai-service/app/main.py`。本文件只维护稳定接口契约；评测证据见 [Final Freeze 证据归档](../evidence/final-freeze/README.md)。
 
 本文件描述已存在的 HTTP 接口及稳定网页入口。接口审计以本文件和代码路由为对照；接口验证统一使用 curl、Go/Python 集成测试和页面内 fetch，不把浏览器直接打开 JSON 时的 `ERR_BLOCKED_BY_CLIENT` 当作应用路由错误。
 

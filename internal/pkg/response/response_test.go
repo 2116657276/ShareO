@@ -5,18 +5,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
-
-	"github.com/gin-gonic/gin"
 )
-
-func init() { gin.SetMode(gin.TestMode) }
 
 func TestSuccess(t *testing.T) {
 	w := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(w)
-	c.Request = httptest.NewRequest("GET", "/", nil)
 
-	Success(c, map[string]string{"key": "val"})
+	Success(w, map[string]string{"key": "val"})
 
 	if w.Code != http.StatusOK {
 		t.Errorf("expected 200, got %d", w.Code)
@@ -30,10 +24,8 @@ func TestSuccess(t *testing.T) {
 
 func TestBadRequest(t *testing.T) {
 	w := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(w)
-	c.Request = httptest.NewRequest("GET", "/", nil)
 
-	BadRequest(c, "bad input")
+	BadRequest(w, "bad input")
 
 	if w.Code != http.StatusBadRequest {
 		t.Errorf("expected 400, got %d", w.Code)
@@ -47,10 +39,8 @@ func TestBadRequest(t *testing.T) {
 
 func TestUnauthorized(t *testing.T) {
 	w := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(w)
-	c.Request = httptest.NewRequest("GET", "/", nil)
 
-	Unauthorized(c, "请先登录")
+	Unauthorized(w, "请先登录")
 
 	if w.Code != http.StatusUnauthorized {
 		t.Errorf("expected 401, got %d", w.Code)
@@ -69,10 +59,8 @@ func TestUnauthorized(t *testing.T) {
 
 func TestForbidden(t *testing.T) {
 	w := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(w)
-	c.Request = httptest.NewRequest("GET", "/", nil)
 
-	Forbidden(c, "需要管理员权限")
+	Forbidden(w, "需要管理员权限")
 
 	if w.Code != http.StatusForbidden {
 		t.Errorf("expected 403, got %d", w.Code)
@@ -91,10 +79,8 @@ func TestForbidden(t *testing.T) {
 
 func TestNotFound(t *testing.T) {
 	w := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(w)
-	c.Request = httptest.NewRequest("GET", "/", nil)
 
-	NotFound(c, "帖子不存在")
+	NotFound(w, "帖子不存在")
 
 	if w.Code != http.StatusNotFound {
 		t.Errorf("expected 404, got %d", w.Code)
@@ -113,10 +99,8 @@ func TestNotFound(t *testing.T) {
 
 func TestInternalError(t *testing.T) {
 	w := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(w)
-	c.Request = httptest.NewRequest("GET", "/", nil)
 
-	InternalError(c, "internal error")
+	InternalError(w, "internal error")
 
 	if w.Code != http.StatusInternalServerError {
 		t.Errorf("expected 500, got %d", w.Code)
@@ -135,10 +119,8 @@ func TestInternalError(t *testing.T) {
 
 func TestSuccessWithMessage(t *testing.T) {
 	w := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(w)
-	c.Request = httptest.NewRequest("GET", "/", nil)
 
-	SuccessWithMessage(c, "custom success msg", map[string]string{"key": "val"})
+	SuccessWithMessage(w, "custom success msg", map[string]string{"key": "val"})
 
 	if w.Code != http.StatusOK {
 		t.Errorf("expected 200, got %d", w.Code)
@@ -160,10 +142,8 @@ func TestSuccessWithMessage(t *testing.T) {
 
 func TestError(t *testing.T) {
 	w := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(w)
-	c.Request = httptest.NewRequest("GET", "/", nil)
 
-	Error(c, http.StatusBadRequest, ErrCodeBadRequest, "direct error call")
+	Error(w, http.StatusBadRequest, ErrCodeBadRequest, "direct error call")
 
 	if w.Code != http.StatusBadRequest {
 		t.Errorf("expected 400, got %d", w.Code)

@@ -1,3 +1,5 @@
+import asyncio
+import contextlib
 import os
 import uuid
 
@@ -57,6 +59,141 @@ async def test_pending_message_is_reclaimed_then_acked_after_retry_budget():
         assert attempts == 4
         assert await redis.xpending_range(stream, group, "-", "+", 10) == []
     finally:
+        await redis.delete(stream)
+        await redis.aclose()
+
+
+@pytest.mark.integration
+async def test_ownership_heartbeat_prevents_long_task_reclaim_without_changing_attempts():
+    redis_url = os.getenv("SHAREO_TEST_REDIS_URL")
+    if not redis_url:
+        pytest.skip("set SHAREO_TEST_REDIS_URL to run Redis integration tests")
+
+    redis = Redis.from_url(redis_url, decode_responses=True)
+    suffix = uuid.uuid4().hex
+    stream = f"shareo:test:heartbeat:{suffix}"
+    group = f"workers:{suffix}"
+    message_id = await redis.xadd(stream, {"kind": "long-running"})
+    await redis.xgroup_create(stream, group, id="0-0")
+    delivered = await redis.xreadgroup(group, "old-worker", {stream: ">"}, count=1)
+    fields = delivered[0][1][0][1]
+    handler_started = asyncio.Event()
+    finish_handler = asyncio.Event()
+    reclaimed: list[str] = []
+
+    async def slow_handler(stream_id, _fields):
+        handler_started.set()
+        await finish_handler.wait()
+        reclaimed.append(f"old:{stream_id}")
+
+    async def replacement_handler(stream_id, _fields):
+        reclaimed.append(f"replacement:{stream_id}")
+
+    old = StreamConsumer(
+        redis,
+        stream,
+        group,
+        "old-worker",
+        min_idle_time_ms=100,
+        batch_size=1,
+        ownership_heartbeat_ms=10,
+    )
+    replacement = StreamConsumer(
+        redis,
+        stream,
+        group,
+        "replacement",
+        min_idle_time_ms=100,
+        batch_size=1,
+    )
+    try:
+        processing = asyncio.create_task(old._process_message(slow_handler, message_id, fields))
+        await handler_started.wait()
+        await asyncio.sleep(0.18)
+
+        await replacement.reclaim_pending(replacement_handler)
+        pending = await redis.xpending_range(stream, group, message_id, message_id, 1)
+        assert reclaimed == []
+        assert pending[0]["consumer"] == "old-worker"
+        assert pending[0]["times_delivered"] == 1
+
+        finish_handler.set()
+        await processing
+
+        assert reclaimed == [f"old:{message_id}"]
+        assert await redis.xpending_range(stream, group, "-", "+", 10) == []
+    finally:
+        finish_handler.set()
+        processing.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await processing
+        await redis.delete(stream)
+        await redis.aclose()
+
+
+@pytest.mark.integration
+async def test_stopped_heartbeat_leaves_message_available_for_natural_reclaim():
+    redis_url = os.getenv("SHAREO_TEST_REDIS_URL")
+    if not redis_url:
+        pytest.skip("set SHAREO_TEST_REDIS_URL to run Redis integration tests")
+
+    redis = Redis.from_url(redis_url, decode_responses=True)
+    suffix = uuid.uuid4().hex
+    stream = f"shareo:test:stop:{suffix}"
+    group = f"workers:{suffix}"
+    message_id = await redis.xadd(stream, {"kind": "interrupted"})
+    await redis.xgroup_create(stream, group, id="0-0")
+    delivered = await redis.xreadgroup(group, "old-worker", {stream: ">"}, count=1)
+    fields = delivered[0][1][0][1]
+    handler_started = asyncio.Event()
+    never_finish = asyncio.Event()
+    replacement_calls: list[str] = []
+
+    async def interrupted_handler(_stream_id, _fields):
+        handler_started.set()
+        await never_finish.wait()
+
+    async def replacement_handler(stream_id, _fields):
+        replacement_calls.append(stream_id)
+
+    old = StreamConsumer(
+        redis,
+        stream,
+        group,
+        "old-worker",
+        min_idle_time_ms=100,
+        batch_size=1,
+        ownership_heartbeat_ms=10,
+    )
+    replacement = StreamConsumer(
+        redis,
+        stream,
+        group,
+        "replacement",
+        min_idle_time_ms=100,
+        batch_size=1,
+    )
+    try:
+        processing = asyncio.create_task(
+            old._process_message(interrupted_handler, message_id, fields)
+        )
+        await handler_started.wait()
+        processing.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await processing
+
+        pending = await redis.xpending_range(stream, group, message_id, message_id, 1)
+        assert pending[0]["consumer"] == "old-worker"
+        await asyncio.sleep(0.12)
+        await replacement.reclaim_pending(replacement_handler)
+
+        assert replacement_calls == [message_id]
+        assert await redis.xpending_range(stream, group, "-", "+", 10) == []
+    finally:
+        never_finish.set()
+        processing.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await processing
         await redis.delete(stream)
         await redis.aclose()
 

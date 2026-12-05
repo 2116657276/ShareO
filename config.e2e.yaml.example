@@ -15,7 +15,6 @@ database:
   password: "shareo_pass"
   dbname: shareo_e2e
   charset: utf8mb4
-  max_idle_conns: 2
   max_open_conns: 10
   conn_max_lifetime: 300
 

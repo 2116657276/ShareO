@@ -12,7 +12,6 @@ import (
 
 	"github.com/zhoujianlin/ShareO/internal/model"
 	"github.com/zhoujianlin/ShareO/internal/repository"
-	"gorm.io/gorm"
 )
 
 const (
@@ -119,7 +118,7 @@ func (s *ChatService) EnsureDM(ctx context.Context, user1ID, user2ID int64) (*mo
 		return nil, chatError(ErrChatInvalid, "不能和自己或无效用户创建私聊")
 	}
 	if err := s.repo.ValidateActiveUsers(ctx, []int64{user1ID, user2ID}); err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
+		if errors.Is(err, repository.ErrNotFound) {
 			return nil, chatError(ErrChatNotFound, "用户不存在或不可用")
 		}
 		return nil, err
@@ -245,7 +244,7 @@ func (s *ChatService) MarkRead(ctx context.Context, convID, userID, messageID in
 		return err
 	}
 	if err := s.repo.UpdateReadMarker(ctx, convID, userID, messageID); err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
+		if errors.Is(err, repository.ErrNotFound) {
 			return chatError(ErrChatNotFound, "消息不存在")
 		}
 		return err
@@ -493,7 +492,7 @@ func (s *ChatService) ValidateUser(ctx context.Context, userID int64) error {
 		return chatError(ErrChatForbidden, "账号不可用")
 	}
 	if err := s.repo.ValidateActiveUsers(ctx, []int64{userID}); err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
+		if errors.Is(err, repository.ErrNotFound) {
 			return chatError(ErrChatForbidden, "账号不可用")
 		}
 		return err
@@ -506,7 +505,7 @@ func (s *ChatService) conversation(ctx context.Context, convID int64) (*model.Co
 		return nil, chatError(ErrChatInvalid, "会话 ID 无效")
 	}
 	conv, err := s.repo.GetConversation(ctx, convID)
-	if errors.Is(err, gorm.ErrRecordNotFound) {
+	if errors.Is(err, repository.ErrNotFound) {
 		return nil, chatError(ErrChatNotFound, "会话不存在")
 	}
 	return conv, err
@@ -641,7 +640,7 @@ func (s *ChatService) ReplyAsBot(
 			ctx, sourceMessageID, conversationID, content, citations,
 		)
 	}
-	if errors.Is(err, repository.ErrInvalidBotConversation) || errors.Is(err, gorm.ErrRecordNotFound) {
+	if errors.Is(err, repository.ErrInvalidBotConversation) || errors.Is(err, repository.ErrNotFound) {
 		return nil, chatError(ErrChatForbidden, "不是有效的 Bot 私聊")
 	}
 	if err != nil {

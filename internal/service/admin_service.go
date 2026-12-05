@@ -7,7 +7,6 @@ import (
 
 	"github.com/zhoujianlin/ShareO/internal/model"
 	"github.com/zhoujianlin/ShareO/internal/repository"
-	"gorm.io/gorm"
 )
 
 var (
@@ -53,7 +52,7 @@ func (s *AdminService) DeletePost(postID int64, adminID int64) error {
 	}
 
 	if err := s.postRepo.AdminSoftDelete(postID); err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
+		if errors.Is(err, repository.ErrNotFound) {
 			return ErrPostNotFound
 		}
 		return err
@@ -69,7 +68,7 @@ func (s *AdminService) ReviewPost(postID int64, status, comment string, reviewer
 		return ErrAdminReviewInvalid
 	}
 	err := s.postRepo.UpdateStatus(postID, status, comment, reviewerID)
-	if errors.Is(err, gorm.ErrRecordNotFound) {
+	if errors.Is(err, repository.ErrNotFound) {
 		return ErrPostNotFound
 	}
 	if err == nil {
@@ -118,7 +117,7 @@ func (s *AdminService) UpdateUserStatus(adminID, targetUserID int64, status int8
 		return ErrAdminStatusInvalid
 	}
 	if err := s.userRepo.UpdateStatus(targetUserID, status); err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
+		if errors.Is(err, repository.ErrNotFound) {
 			return ErrAdminUserNotFound
 		}
 		return err

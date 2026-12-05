@@ -7,12 +7,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/gin-gonic/gin"
 	"github.com/zhoujianlin/ShareO/internal/service"
 )
 
 func TestChatErrorHTTPMapping(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 	tests := []struct {
 		err  error
 		want int
@@ -25,8 +23,7 @@ func TestChatErrorHTTPMapping(t *testing.T) {
 	}
 	for _, tt := range tests {
 		recorder := httptest.NewRecorder()
-		ctx, _ := gin.CreateTestContext(recorder)
-		handleChatError(ctx, tt.err)
+		handleChatError(recorder, tt.err)
 		if recorder.Code != tt.want {
 			t.Fatalf("error %v returned %d, want %d", tt.err, recorder.Code, tt.want)
 		}

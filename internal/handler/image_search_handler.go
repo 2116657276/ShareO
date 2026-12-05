@@ -10,7 +10,6 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/gin-gonic/gin"
 	"github.com/zhoujianlin/ShareO/internal/model"
 	"github.com/zhoujianlin/ShareO/internal/pkg/response"
 	"github.com/zhoujianlin/ShareO/internal/repository"
@@ -45,8 +44,8 @@ const defaultImageSearchScoreThreshold = 0.39
 
 // ImageSearchPage renders the authenticated shell for semantic image search.
 // The browser calls the existing public API; no AI credentials cross this boundary.
-func (h *ImageSearchHandler) ImageSearchPage(c *gin.Context) {
-	c.HTML(http.StatusOK, "image_search.html", userData(c, gin.H{
+func (h *ImageSearchHandler) ImageSearchPage(w http.ResponseWriter, r *http.Request) {
+	renderHTML(w, r, http.StatusOK, "image_search.html", userData(r, map[string]any{
 		"title": "搜索 - ShareO",
 	}))
 }
@@ -81,33 +80,33 @@ func imageSearchScoreThreshold() float64 {
 	return parsed
 }
 
-func (h *ImageSearchHandler) Search(c *gin.Context) {
+func (h *ImageSearchHandler) Search(w http.ResponseWriter, r *http.Request) {
 	release, ok := service.TryAcquireAISearchSlot()
 	if !ok {
-		response.Error(c, http.StatusTooManyRequests, response.ErrCodeRateLimit, "搜索请求较多，请稍后再试")
+		response.Error(w, http.StatusTooManyRequests, response.ErrCodeRateLimit, "搜索请求较多，请稍后再试")
 		return
 	}
 	defer release()
 	started := time.Now()
-	query := strings.TrimSpace(c.Query("q"))
+	query := strings.TrimSpace(r.URL.Query().Get("q"))
 	if query == "" || utf8.RuneCountInString(query) > 200 {
-		response.BadRequest(c, "搜索描述长度必须为 1-200 个字符")
+		response.BadRequest(w, "搜索描述长度必须为 1-200 个字符")
 		return
 	}
 	limit := 10
-	if raw := c.Query("limit"); raw != "" {
+	if raw := r.URL.Query().Get("limit"); raw != "" {
 		parsed, err := strconv.Atoi(raw)
 		if err != nil || parsed < 1 || parsed > 20 {
-			response.BadRequest(c, "limit 必须为 1-20")
+			response.BadRequest(w, "limit 必须为 1-20")
 			return
 		}
 		limit = parsed
 	}
 
 	body, _ := json.Marshal(map[string]any{"query": query, "limit": limit})
-	req, err := http.NewRequestWithContext(c.Request.Context(), http.MethodPost, h.aiBaseURL+"/v1/search/images", strings.NewReader(string(body)))
+	req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, h.aiBaseURL+"/v1/search/images", strings.NewReader(string(body)))
 	if err != nil {
-		response.Error(c, http.StatusServiceUnavailable, response.ErrCodeInternal, "语义搜图暂不可用")
+		response.Error(w, http.StatusServiceUnavailable, response.ErrCodeInternal, "语义搜图暂不可用")
 		return
 	}
 	req.Header.Set("Content-Type", "application/json")
@@ -117,18 +116,18 @@ func (h *ImageSearchHandler) Search(c *gin.Context) {
 	resp, err := h.client.Do(req)
 	if err != nil {
 		slog.Warn("semantic image search request failed", "duration_ms", time.Since(started).Milliseconds(), "err", err)
-		response.Error(c, http.StatusServiceUnavailable, response.ErrCodeInternal, "语义搜图暂不可用")
+		response.Error(w, http.StatusServiceUnavailable, response.ErrCodeInternal, "语义搜图暂不可用")
 		return
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		slog.Warn("semantic image search unavailable", "status", resp.StatusCode, "duration_ms", time.Since(started).Milliseconds())
-		response.Error(c, http.StatusServiceUnavailable, response.ErrCodeInternal, "语义搜图暂不可用")
+		response.Error(w, http.StatusServiceUnavailable, response.ErrCodeInternal, "语义搜图暂不可用")
 		return
 	}
 	var ai imageSearchAIResponse
 	if err := json.NewDecoder(resp.Body).Decode(&ai); err != nil {
-		response.Error(c, http.StatusServiceUnavailable, response.ErrCodeInternal, "语义搜图响应无效")
+		response.Error(w, http.StatusServiceUnavailable, response.ErrCodeInternal, "语义搜图响应无效")
 		return
 	}
 
@@ -147,14 +146,14 @@ func (h *ImageSearchHandler) Search(c *gin.Context) {
 	}
 	posts, err := h.postRepo.FindByIDs(ids)
 	if err != nil {
-		response.InternalError(c, "搜索结果暂不可用")
+		response.InternalError(w, "搜索结果暂不可用")
 		return
 	}
 	postByID := make(map[int64]model.Post, len(posts))
 	for _, post := range posts {
 		postByID[post.ID] = post
 	}
-	results := make([]gin.H, 0, limit)
+	results := make([]map[string]any, 0, limit)
 	returnedPosts := make(map[int64]struct{}, limit)
 	for _, item := range ai.Results {
 		if len(results) >= limit {
@@ -171,7 +170,7 @@ func (h *ImageSearchHandler) Search(c *gin.Context) {
 			continue
 		}
 		returnedPosts[item.PostID] = struct{}{}
-		results = append(results, gin.H{
+		results = append(results, map[string]any{
 			"image_id": item.ImageID, "post_id": item.PostID,
 			"image_url": "/api/v1/images/" + strings.TrimPrefix(item.ObjectKey, "/"),
 			"score":     item.Score,
@@ -179,5 +178,5 @@ func (h *ImageSearchHandler) Search(c *gin.Context) {
 		})
 	}
 	slog.Info("semantic image search complete", "query_length", utf8.RuneCountInString(query), "results", len(results), "duration_ms", time.Since(started).Milliseconds())
-	response.Success(c, gin.H{"query": query, "results": results})
+	response.Success(w, map[string]any{"query": query, "results": results})
 }

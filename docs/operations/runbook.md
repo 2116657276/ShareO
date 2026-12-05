@@ -1,10 +1,10 @@
 # ShareO 运行手册
 
-日常启动、关闭和常用 Make 命令请先看[用户使用指南](../USER_GUIDE.md)。本手册只保留开发审查、索引维护和故障排查内容；当前范围和证据边界见[工程审查](../REVIEW.md)。
+日常启动、关闭和常用 Make 命令请先看[用户使用指南](../USER_GUIDE.md)。本手册保留本机与 Docker Compose 运行、索引维护和故障排查；历史评测结果见 [Final Freeze 证据归档](../evidence/final-freeze/README.md)。
 
 ## 环境与配置
 
-本机运行需要 Go 1.25.1+、Python 3.12、uv、Homebrew PostgreSQL 17（pgvector）、Redis 和 MinIO。AI 评测还需要当前配置的真实 Provider 及本机 47 条图片语料。复制 [`config.yaml.example`](../../config.yaml.example) 为 `config.yaml`，敏感配置只放在未提交的 `.env` 或环境变量中。默认 Go/AI 端口为 `8080`/`8000`。改变端口时，检查显式配置的跨服务 base URL 是否与生效端口一致。
+本机运行需要 Go `1.26.11`、Python 3.12、uv、Homebrew PostgreSQL 17（pgvector）、Redis 和 MinIO。Go 服务采用 Chi v5、pgx v5 / pgxpool 和 sqlc。pgxpool 使用 `database.max_open_conns` 限制连接总数，并自行回收空闲连接。旧配置中的 `database.max_idle_conns` 已弃用，可从配置中移除。AI 评测还需要当前配置的真实 Provider 及本机 47 条图片语料。复制 [`config.yaml.example`](../../config.yaml.example) 为 `config.yaml`，敏感配置只放在未提交的 `.env` 或环境变量中。默认 Go/AI 端口为 `8080`/`8000`。改变端口时，检查显式配置的跨服务 base URL 是否与生效端口一致。Compose env 模板将 Bot 最小重领空闲时间设为 `35000` 毫秒，故障注入时可显式覆盖 `SHAREO_AI_BOT_MIN_IDLE_TIME_MS`。
 
 ```bash
 cp config.yaml.example config.yaml
@@ -64,15 +64,17 @@ make prepare-current-ai-eval VERSION=v2
 ## 检查与回归
 
 ```bash
-SHAREO_SKIP_CURRENT_EVIDENCE=1 make check
+make check
 go test -race ./...
 make test-integration-auto
 make test-api
 ```
 
-`make check` 还会执行当前 Final Freeze 证据门禁；在新的权威运行、三轮 AI 复评和稳定源码指纹收口前，完整命令按设计会报告已知阻塞。日常代码检查使用上面的跳过当前证据选项，不通过删改历史证据绕过门禁。
+`make check` 默认检查公开文档、Git 工作树中的内部文档和危险私人路径。依赖本机 47 张私有图片语料与 Final Freeze 运行号的检查默认关闭，确需核验时执行 `SHAREO_ENABLE_PRIVATE_EVIDENCE=1 python3 scripts/check_docs.py`。
 
 `make test-integration` 用于已经准备好的独立测试 DSN；它要求 `SHAREO_TEST_POSTGRES_DSN`、`SHAREO_TEST_AI_DATABASE_URL` 和 `SHAREO_TEST_REDIS_URL`，不会把跳过集成测试算作通过。`make test-integration-auto` 会创建一个带 `_test` 后缀的临时 PostgreSQL 数据库，测试结束后保留以便检查。`make test-api` 只通过 HTTP API 创建临时用户、帖子和合成图片，并在退出时清理测试对象，不重置业务数据。
+
+运行 `make test-browser-smoke` 前，请准备 Playwright CLI 和 Chromium，使 `playwright-cli` 可从 PATH 找到，或通过 `PLAYWRIGHT_CLI` 指定 CLI 的可执行路径。使用试跑栈的回环地址及合成测试管理员运行。
 
 ## 当前评测与证据
 
@@ -95,40 +97,36 @@ make final-evidence
 
 队列等待、回调、工具步骤等字段只有在现有日志能可靠取得时才记录；无法取得时标记 `unavailable`，不通过估算补齐。单条命令失败只执行一次，状态统一为 `pass`、`fail`、`blocked`、`needs_human_review` 或 `not_run`。
 
-## 旧运行时
+## Docker Compose 隔离试跑
 
-仓库根目录的旧 Compose 使用 MySQL 和 Qdrant，已退役。历史配置和记录保留用于对照。本机 Homebrew 路径与下面的 OrbStack 试跑各自使用独立的依赖和数据。
-
-## OrbStack 隔离试跑
-
-在 Apple Silicon 上使用 `orbstack` context 启动独立的 `shareo-orbstack` 项目。运行时包括 Go、单进程 Python、PostgreSQL 17/pgvector、Redis 和 MinIO。MinIO 从固定官方源码版本构建。浏览器入口默认为 `http://127.0.0.1:18080`，其他服务使用项目内网络。
-
-在仓库根目录执行以下命令。首次复制后，按 [`deploy/env.orbstack.example`](../../deploy/env.orbstack.example) 的说明填入独立随机凭据。已有试跑配置可以直接复用。
+根目录 `compose.yaml` 引入 `deploy/compose.orbstack.yaml`，组成 PostgreSQL 17/pgvector、Redis、MinIO、Go 和 Python AI 的标准 Docker Compose 栈。浏览器入口默认为 `http://127.0.0.1:18080`，其他服务只使用项目内网络。在仓库根目录执行以下命令，并按 [`deploy/env.orbstack.example`](../../deploy/env.orbstack.example) 填入独立随机凭据。
 
 ```bash
-mkdir -p .local/shareo/orbstack
-if [ ! -e .local/shareo/orbstack/.env ]; then
-  install -m 0600 deploy/env.orbstack.example .local/shareo/orbstack/.env
+mkdir -p .local/shareo/compose
+if [ ! -e .local/shareo/compose/.env ]; then
+  install -m 0600 deploy/env.orbstack.example .local/shareo/compose/.env
 fi
 ```
 
 ```bash
-pilot() {
-  docker --context orbstack compose --project-name shareo-orbstack \
-    --env-file .local/shareo/orbstack/.env -f deploy/compose.orbstack.yaml "$@"
+shareo_compose() {
+  docker compose --project-name shareo-orbstack \
+    --env-file .local/shareo/compose/.env -f compose.yaml "$@"
 }
 
-pilot config --quiet
-pilot up --detach --build --wait
-pilot ps --all
-curl --fail http://127.0.0.1:18080/healthz
+shareo_compose config --quiet
+shareo_compose up --detach --build --wait
+shareo_compose ps --all
+curl --noproxy '*' --fail http://127.0.0.1:18080/healthz
 ```
 
-`pilot ps --all` 应显示 `postgres-init` 以退出码 `0` 完成，五个长驻服务处于 `healthy`。模型缓存使用独立命名卷，首次加载需要下载模型权重。可用 `pilot --profile warmup run --rm ai-warmup` 先填充该卷。LLM 地址和密钥默认留空，此时 Bot 提示 Provider 不可用，RAG 和 Agent readiness 为降级。做固定响应验证时，将 LLM 地址指向同一试跑网络内的测试服务。
+`shareo_compose ps --all` 应显示 `postgres-init` 以退出码 `0` 完成，五个长驻服务处于 `healthy`。模型缓存使用独立命名卷，首次加载需要下载模型权重。可用 `shareo_compose --profile warmup run --rm ai-warmup` 先填充该卷。LLM 地址和密钥默认留空，此时 Bot 提示 Provider 不可用，RAG 和 Agent readiness 为降级。做固定响应验证时，将 LLM 地址指向同一试跑网络内的测试服务。
+
+Go、AI 和 MinIO 镜像的运行身份为 UID/GID `10001:10001`，运行日志由 Compose 收集，Go 的静态文件从镜像读取。新空卷从镜像初始化目录权限。沿用旧镜像以 root 写入过的模型卷或 MinIO 数据卷时，先停栈并备份，再在离线迁移中赋予 UID/GID `10001:10001` 对 `/models`、`/data` 及其现有内容的读写权限。
 
 需要与已有试跑并行验收时，使用隔离参数：`SHAREO_ORBSTACK_APP_PORT` 指定不同宿主机端口，`SHAREO_ORBSTACK_VOLUME_PREFIX` 指定独立卷前缀，`SHAREO_ORBSTACK_APP_IMAGE`/`SHAREO_ORBSTACK_AI_IMAGE`/`SHAREO_ORBSTACK_MINIO_IMAGE` 指定独立镜像标签。`--profile fixture` 会启动不发宿主端口的 `llm-fixture` 服务；将 `SHAREO_AI_LLM_BASE_URL` 设为 `http://llm-fixture:8000/v1` 即可走本地固定响应。完整隔离试跑、验收结果和 3 分钟演示见 [隔离演示](orbstack-demo.md)。
 
-试跑仅使用合成账号、合成图片和试跑卷。暂停时执行 `pilot --profile fixture stop`，保留卷以便继续验证。恢复时执行 `pilot --profile fixture up --detach --wait`。
+试跑仅使用合成账号、合成图片和试跑卷。暂停时执行 `shareo_compose --profile fixture stop`，保留卷以便继续验证。恢复时执行 `shareo_compose --profile fixture up --detach --wait`。
 
 ## 索引运维
 
@@ -155,4 +153,4 @@ make reconcile-index APPLY=1
 
 全新本机数据集使用 `CONFIRM=YES make local-photo-seed`。它会先校验 PostgreSQL 业务库仅含固定 Bot/测试用户、快照并清空指定 MinIO bucket，再上传 47 张图片、创建已审核帖子、发布索引任务并校验代理与语义搜图；不会自动删除已有业务库或猜测凭据。
 
-恢复依赖后的行为和其它发布证据边界不在本手册重复维护，以 [工程审查](../REVIEW.md) 和 Final Freeze 证据归档为准。
+恢复依赖后的行为以本手册的故障表为准，历史评测边界见 [Final Freeze 证据归档](../evidence/final-freeze/README.md)。

@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 from urllib.parse import unquote
@@ -13,6 +14,7 @@ from urllib.parse import unquote
 ROOT = Path(__file__).resolve().parents[1]
 LINK_RE = re.compile(r"(?<!!)\[[^]]*]\(([^)]+)\)")
 SKIP_PREFIXES = ("http://", "https://", "mailto:", "#")
+PRIVATE_EVIDENCE_ENV = "SHAREO_ENABLE_PRIVATE_EVIDENCE"
 SKIP_DIRECTORIES = {
     ".git",
     ".venv",
@@ -40,12 +42,85 @@ RETIRED_REFERENCES = (
     "make test-agent-e2e",
     "make test-degradation",
 )
+INTERNAL_DOC_RE = re.compile(
+    r"(?i)(?:^|/)"
+    r"(?:AGENTS\.md|(?:TASK|REVIEW)(?:[-_.][^/]*)?\.md|"
+    r"(?:resume|interview|self[-_]?review|agent[-_]?review)"
+    r"(?:[-_.][^/]*)?\.(?:md|txt|doc|docx|pdf))$"
+)
+PRIVATE_PATH_SEGMENTS = {
+    ".agents",
+    ".cache",
+    ".codex",
+    ".local",
+    ".venv",
+    "desktop",
+    "documents",
+    "downloads",
+    "golandprojects",
+    "home",
+    "node_modules",
+    "resources",
+    "users",
+    "简历",
+}
+PRIVATE_FILE_RE = re.compile(
+    r"(?i)(?:^|/)(?:\.env(?!\.example$)|config\.yaml$|"
+    r"id_(?:rsa|ed25519)(?:\.pub)?$|.*\.(?:key|pem|p12)$)"
+)
 
 
 def markdown_files() -> list[Path]:
     return sorted(
-        path for path in ROOT.rglob("*.md") if not SKIP_DIRECTORIES.intersection(path.parts)
+        path
+        for path in ROOT.rglob("*.md")
+        if not SKIP_DIRECTORIES.intersection(path.relative_to(ROOT).parts)
     )
+
+
+def git_tree_files() -> list[str]:
+    try:
+        result = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(ROOT),
+                "ls-files",
+                "--cached",
+                "--others",
+                "--exclude-standard",
+                "-z",
+            ],
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise RuntimeError(f"cannot inspect Git worktree: {exc}") from exc
+
+    paths = []
+    for raw_path in result.stdout.decode("utf-8").split("\0"):
+        if raw_path and os.path.lexists(ROOT / raw_path):
+            paths.append(raw_path.replace("\\", "/"))
+    return paths
+
+
+def validate_public_tree(failures: list[str]) -> None:
+    try:
+        paths = git_tree_files()
+    except RuntimeError as exc:
+        failures.append(str(exc))
+        return
+
+    for path in paths:
+        if INTERNAL_DOC_RE.search(path):
+            failures.append(f"internal documentation must not be public: {path}")
+        if any(part.casefold() in PRIVATE_PATH_SEGMENTS for part in path.split("/")):
+            failures.append(f"private runtime path must not be tracked: {path}")
+        if PRIVATE_FILE_RE.search(path):
+            failures.append(
+                f"private configuration or key material must not be tracked: {path}"
+            )
 
 
 def validate_links(files: list[Path], failures: list[str]) -> None:
@@ -71,8 +146,8 @@ def validate_retired_references(files: list[Path], failures: list[str]) -> None:
                 failures.append(f"{source.relative_to(ROOT)} contains retired reference: {retired}")
 
 
-def validate_current_evidence(failures: list[str]) -> None:
-    if os.environ.get("SHAREO_SKIP_CURRENT_EVIDENCE") == "1":
+def validate_private_evidence(failures: list[str]) -> None:
+    if os.environ.get(PRIVATE_EVIDENCE_ENV) != "1":
         return
     evidence_dir = ROOT / "docs" / "evidence" / "final-freeze"
     summary_path = evidence_dir / "quality-summary.json"
@@ -125,24 +200,25 @@ def validate_current_evidence(failures: list[str]) -> None:
 
 def main() -> int:
     failures: list[str] = []
+    validate_public_tree(failures)
     files = markdown_files()
     validate_links(files, failures)
     validate_retired_references(files, failures)
-    validate_current_evidence(failures)
+    validate_private_evidence(failures)
     if failures:
         print("Documentation validation failed:", file=sys.stderr)
         for failure in failures:
             print(f"  {failure}", file=sys.stderr)
         return 1
-    if os.environ.get("SHAREO_SKIP_CURRENT_EVIDENCE") == "1":
+    if os.environ.get(PRIVATE_EVIDENCE_ENV) != "1":
         print(
             f"Documentation validation OK ({len(files)} Markdown files); "
-            "current evidence check skipped by caller."
+            "public tree and links are valid; private evidence check is disabled."
         )
     else:
         print(
             f"Documentation validation OK ({len(files)} Markdown files); "
-            "current evidence is authoritative."
+            "public tree and links are valid; private corpus evidence is authoritative."
         )
     return 0
 

@@ -1,12 +1,12 @@
 # ShareO 功能矩阵
 
-> 更新时间：2026-08-28 | 本文只维护稳定能力；当前状态和证据边界以 [REVIEW.md](REVIEW.md) 为准
+> 更新时间：2026-12-04 | 本文只维护稳定能力；运行与故障处理见 [运行手册](operations/runbook.md)
 
 ## 功能能力
 
 | 能力 | 用户入口 | 核心依赖 | 当前状态 | 主要证据 |
 |---|---|---|---|---|
-| 注册、登录、资料、改密、退出 | `/login`、`/register`、`/settings` | Go、PostgreSQL、Redis 当前令牌校验 | Redis 不可用时受保护请求 fail-closed。注册账户已落库而会话写入失败时，API 和 Web 返回 `503`，提示恢复后直接登录 | [认证故障验证](REVIEW.md#2026-11-23-首轮优化与-orbstack-验证) |
+| 注册、登录、资料、改密、退出 | `/login`、`/register`、`/settings` | Go、PostgreSQL、Redis 当前令牌校验 | Redis 不可用时受保护请求 fail-closed。注册账户已落库而会话写入失败时，API 和 Web 返回 `503`，提示恢复后直接登录 | 认证故障测试 |
 | 响应式界面与主题 | 全部页面、“设置和动态” | 共享模板、CSS、浏览器本地偏好 | 已实现手机/桌面响应式布局；默认 ShareO 琥珀色，可切换经典黑白主题；两套主题保持低对比度 | 浏览器 smoke、模板契约与静态检查 |
 | 图文发布与编辑 | `/post/create`、`/post/:id/edit` | PostgreSQL、MinIO | 已实现 | 上传/帖子测试 |
 | Feed与帖子详情 | `/home`、`/post/:id` | PostgreSQL、Redis缓存 | 单/双列均使用 1200px 高清中图，新上传采用 JPEG 90% 质量；人工 smoke 已覆盖 Feed，完整移动端/实时 WebSocket仍未形成浏览器自动化证据 | 社区回归 |
@@ -20,7 +20,7 @@
 | 关注动态 | `/following`、`/api/v1/feed/following` | PostgreSQL、现有 follows 与 Feed | 完整关注用户名单独显示；关注对象没有帖子时仍显示用户资料，动态使用同一帖子流 | 关注动态接口、可见性与分页测试 |
 | 响应式帖子流与评论热度 | `/home`、`/following`、`/post/:id` | PostgreSQL、静态 CSS/JS | 双主题低对比度布局；帖子多图横向轮播；主页展示高赞评论；评论可点赞/取消点赞；网页评论失败显示稳定提示 | 静态模板、迁移和接口契约审查 |
 | 正文向量检索 | 内部能力 | FastEmbed、Psycopg 3、pgvector | 已实现 | PostgreSQL pgvector round-trip |
-| 私聊 RAG Bot | `/chat` 中 `shareo_bot` | PostgreSQL outbox、Redis Streams、RAG、LLM | 消息与任务 outbox 同事务，publisher 可重试补发。内部 `401` 时保留 pending 条目供 Worker 重领。可见引用包含帖子图片、作者和摘要预览 | [故障恢复和引用验证](REVIEW.md#2026-11-23-首轮优化与-orbstack-验证)。历史 v1 RAG 机器评测见 Final Freeze |
+| 私聊 RAG Bot | `/chat` 中 `shareo_bot` | PostgreSQL outbox、Redis Streams、RAG、LLM | 消息与任务 outbox 同事务，publisher 可重试补发。内部 `401` 时保留 pending 条目供 Worker 重领。可见引用包含帖子图片、作者和摘要预览 | 故障恢复和引用测试；历史 v1 RAG 机器评测见 [Final Freeze](evidence/final-freeze/README.md) |
 | 只读社区知识 Agent | 搜索页“问问小O”进入专属 Agent 会话 | LangGraph、RAG、pgvector、Go 内部只读接口 | Bot 不出现在普通私聊列表；复用既有会话与 `ai_mode=agent`，按问题意图收窄工具面，不新增公开 Agent API | 当前报告 v1 的 36 条真实 Provider 评测；完整来源覆盖率 `0.9722`、引用精度 `0.9583`、禁止/额外工具 `0`、注入拒答失败 `0` |
 
 ## 内容可见性
@@ -43,14 +43,14 @@
 - Python 不持有 PostgreSQL `public` 或 MinIO 凭证，只使用 AI 账号访问 `ai` schema。
 - LLM 输出必须经过 chunk 白名单和 Go 帖子可见性二次校验。
 - mock Provider 只用于工程测试；本次报告使用当前配置的真实 Provider。
-- 当前本机故障降级范围见 [`docs/REVIEW.md`](REVIEW.md) 与 [Final Freeze](evidence/final-freeze/README.md)。旧 Compose 路径已退役。
+- 当前故障降级行为见 [运行手册](operations/runbook.md)，历史评测见 [Final Freeze](evidence/final-freeze/README.md)。
 
 ## 明确排除
 
 转帖、话题、群聊、写入型 Agent、外部工具、独立 Bot页面、消息撤回/编辑、音视频和生产级多租户均不在当前范围，也不作为后续路线图。私人收藏与同一私聊入口中的只读 Agent 是经 ADR 明确批准的范围例外。
 
-默认 `shareo_bot` 消息仍是固定触发、固定检索—生成—回调管线；显式深度分析才进入受限 Agent。简历不得把该功能改称为通用 Agent。
+默认 `shareo_bot` 消息仍是固定触发、固定检索—生成—回调管线；显式深度分析才进入受限 Agent。
 
 ## 状态入口
 
-当前状态只在 [TASK.md](../TASK.md) 和 [工程审查](REVIEW.md) 维护。
+当前运行状态通过健康检查、日志和数据库队列查询确认。

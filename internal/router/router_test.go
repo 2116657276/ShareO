@@ -7,11 +7,10 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/gin-gonic/gin"
+	"github.com/zhoujianlin/ShareO/internal/middleware"
 )
 
 func TestRemovedFeatureRoutesReturnNotFound(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 	oldWorkingDir, err := os.Getwd()
 	if err != nil {
 		t.Fatal(err)
@@ -47,7 +46,6 @@ func TestRemovedFeatureRoutesReturnNotFound(t *testing.T) {
 }
 
 func TestFavoriteRoutesRequireAuthentication(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 	engine := SetupRouter()
 	for _, request := range []struct {
 		method string
@@ -66,7 +64,6 @@ func TestFavoriteRoutesRequireAuthentication(t *testing.T) {
 }
 
 func TestFollowingPageRequiresAuthentication(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 	engine := SetupRouter()
 	recorder := httptest.NewRecorder()
 	engine.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/following", nil))
@@ -79,7 +76,6 @@ func TestFollowingPageRequiresAuthentication(t *testing.T) {
 }
 
 func TestFollowingFeedRequiresAuthentication(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 	engine := SetupRouter()
 	recorder := httptest.NewRecorder()
 	engine.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/api/v1/feed/following?page=1&page_size=12", nil))
@@ -89,10 +85,9 @@ func TestFollowingFeedRequiresAuthentication(t *testing.T) {
 }
 
 func TestSetupRouterDoesNotTrustForwardedClientIPByDefault(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 	engine := SetupRouter()
-	engine.GET("/__test/client-ip", func(c *gin.Context) {
-		c.String(http.StatusOK, c.ClientIP())
+	engine.Get("/__test/client-ip", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(middleware.ClientIP(r)))
 	})
 
 	req := httptest.NewRequest(http.MethodGet, "/__test/client-ip", nil)

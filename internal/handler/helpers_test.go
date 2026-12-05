@@ -5,10 +5,9 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/gin-gonic/gin"
+	"context"
+	"github.com/go-chi/chi/v5"
 )
-
-func init() { gin.SetMode(gin.TestMode) }
 
 func TestCalcPages(t *testing.T) {
 	tests := []struct {
@@ -35,114 +34,94 @@ func TestCalcPages(t *testing.T) {
 }
 
 func TestGetPage(t *testing.T) {
-	w := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(w)
-	c.Request = httptest.NewRequest("GET", "/test?page=5", nil)
+	r := httptest.NewRequest("GET", "/test?page=5", nil)
 
-	page := getPage(c)
+	page := getPage(r)
 	if page != 5 {
 		t.Errorf("getPage = %d, want 5", page)
 	}
 }
 
 func TestGetPage_Default(t *testing.T) {
-	w := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(w)
-	c.Request = httptest.NewRequest("GET", "/test", nil)
+	r := httptest.NewRequest("GET", "/test", nil)
 
-	page := getPage(c)
+	page := getPage(r)
 	if page != 1 {
 		t.Errorf("getPage default = %d, want 1", page)
 	}
 }
 
 func TestGetPage_Negative(t *testing.T) {
-	w := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(w)
-	c.Request = httptest.NewRequest("GET", "/test?page=-5", nil)
+	r := httptest.NewRequest("GET", "/test?page=-5", nil)
 
-	page := getPage(c)
+	page := getPage(r)
 	if page != 1 {
 		t.Errorf("getPage negative = %d, want 1", page)
 	}
 }
 
 func TestGetPageSizePair(t *testing.T) {
-	w := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(w)
-	c.Request = httptest.NewRequest("GET", "/test?page=3&page_size=30", nil)
+	r := httptest.NewRequest("GET", "/test?page=3&page_size=30", nil)
 
-	page, pageSize := getPageSizePair(c, 50)
+	page, pageSize := getPageSizePair(r, 50)
 	if page != 3 || pageSize != 30 {
 		t.Errorf("getPageSizePair = (%d, %d), want (3, 30)", page, pageSize)
 	}
 }
 
 func TestGetPageSizePair_Default(t *testing.T) {
-	w := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(w)
-	c.Request = httptest.NewRequest("GET", "/test", nil)
+	r := httptest.NewRequest("GET", "/test", nil)
 
-	page, pageSize := getPageSizePair(c, 50)
+	page, pageSize := getPageSizePair(r, 50)
 	if page != 1 || pageSize != 50 {
 		t.Errorf("getPageSizePair defaults = (%d, %d), want (1, 50)", page, pageSize)
 	}
 }
 
 func TestGetPageSizePair_MaxClamp(t *testing.T) {
-	w := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(w)
-	c.Request = httptest.NewRequest("GET", "/test?page_size=500", nil)
+	r := httptest.NewRequest("GET", "/test?page_size=500", nil)
 
-	_, pageSize := getPageSizePair(c, 50)
+	_, pageSize := getPageSizePair(r, 50)
 	if pageSize != 50 {
 		t.Errorf("page_size should be clamped to 50, got %d", pageSize)
 	}
 }
 
 func TestGetInt64Param(t *testing.T) {
-	w := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(w)
-	c.Params = gin.Params{{Key: "id", Value: "42"}}
+	r := httptest.NewRequest("GET", "/42", nil)
+	route := chi.NewRouteContext()
+	route.URLParams.Add("id", "42")
+	r = r.WithContext(context.WithValue(r.Context(), chi.RouteCtxKey, route))
 
-	id := getInt64Param(c, "id")
+	id := getInt64Param(r, "id")
 	if id != 42 {
 		t.Errorf("getInt64Param = %d, want 42", id)
 	}
 }
 
 func TestGetInt64Param_Missing(t *testing.T) {
-	w := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(w)
+	r := httptest.NewRequest("GET", "/", nil)
 
-	id := getInt64Param(c, "nonexistent")
+	id := getInt64Param(r, "nonexistent")
 	if id != 0 {
 		t.Errorf("getInt64Param missing = %d, want 0", id)
 	}
 }
 
 func TestUserData_NoUser(t *testing.T) {
-	w := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(w)
-	c.Request = httptest.NewRequest("GET", "/test", nil)
+	r := httptest.NewRequest("GET", "/test", nil)
 
-	data := userData(c, nil)
+	data := userData(r, nil)
 	if _, ok := data["user_id"]; ok {
 		t.Error("user_id should not be set for unauthenticated request")
 	}
 }
 
 func TestUserData_WithUserContext(t *testing.T) {
-	// This test verifies that userData correctly extracts user context values.
-	// We test with userID=0 to avoid DB dependency (userID>0 triggers FindByID).
-	w := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(w)
-	c.Request = httptest.NewRequest("GET", "/test", nil)
-	c.Set("user_id", int64(0))
-	c.Set("username", "")
-	c.Set("role", "")
+	// Anonymous viewers retain the supplied page data.
+	r := httptest.NewRequest("GET", "/test", nil)
 
-	data := userData(c, gin.H{"title": "Test"})
+	data := userData(r, map[string]any{"title": "Test"})
 	if _, ok := data["user_id"]; ok {
 		t.Error("user_id should not be set for userID=0")
 	}
@@ -151,28 +130,10 @@ func TestUserData_WithUserContext(t *testing.T) {
 	}
 }
 
-func TestUserData_WithCachedAvatar(t *testing.T) {
-	w := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(w)
-	c.Request = httptest.NewRequest("GET", "/test", nil)
-	// Simulate pre-cached avatar in context
-	c.Set("user_id", int64(1))
-	c.Set("username", "testuser")
-	c.Set("role", "user")
-	c.Set("ctx_avatar_url", "http://example.com/avatar.jpg")
-
-	data := userData(c, gin.H{})
-	if data["user_avatar"].(string) != "http://example.com/avatar.jpg" {
-		t.Errorf("avatar = %v, want http://example.com/avatar.jpg", data["user_avatar"])
-	}
-}
-
 func TestRespondPage(t *testing.T) {
 	w := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(w)
-	c.Request = httptest.NewRequest("GET", "/test", nil)
 
-	respondPage(c, 1, 20, []string{"a", "b"}, 100)
+	respondPage(w, 1, 20, []string{"a", "b"}, 100)
 
 	if w.Code != 200 {
 		t.Errorf("expected 200, got %d", w.Code)
@@ -225,10 +186,8 @@ func TestGetPageSizePair_Boundary(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			w := httptest.NewRecorder()
-			c, _ := gin.CreateTestContext(w)
-			c.Request = httptest.NewRequest("GET", "/test?"+tt.queryString, nil)
-			_, ps := getPageSizePair(c, tt.defaultSize)
+			r := httptest.NewRequest("GET", "/test?"+tt.queryString, nil)
+			_, ps := getPageSizePair(r, tt.defaultSize)
 			if ps != tt.wantSize {
 				t.Errorf("pageSize = %d, want %d", ps, tt.wantSize)
 			}
@@ -237,11 +196,9 @@ func TestGetPageSizePair_Boundary(t *testing.T) {
 }
 
 func TestGetPageSizePair_NegativePageSize(t *testing.T) {
-	w := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(w)
-	c.Request = httptest.NewRequest("GET", "/test?page_size=-1", nil)
+	r := httptest.NewRequest("GET", "/test?page_size=-1", nil)
 
-	_, pageSize := getPageSizePair(c, 50)
+	_, pageSize := getPageSizePair(r, 50)
 	if pageSize != 50 {
 		t.Errorf("negative page_size should clamp to default 50, got %d", pageSize)
 	}

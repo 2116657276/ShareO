@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"net/url"
 	"os"
 	"reflect"
 	"sort"
@@ -15,43 +14,106 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/zhoujianlin/ShareO/internal/model"
-	"gorm.io/driver/postgres"
-	"gorm.io/gorm"
 )
 
-func openChatIntegrationDB(t *testing.T) *gorm.DB {
+func openChatIntegrationDB(t *testing.T) *pgxpool.Pool {
 	t.Helper()
 	dsn := os.Getenv("SHAREO_TEST_POSTGRES_DSN")
 	if dsn == "" {
 		t.Skip("set SHAREO_TEST_POSTGRES_DSN to a migrated disposable *_test database")
 	}
-	parsed, err := url.Parse(dsn)
+	poolConfig, err := pgxpool.ParseConfig(dsn)
 	if err != nil {
 		t.Fatal(err)
 	}
-	databaseName := strings.TrimPrefix(parsed.Path, "/")
+	databaseName := poolConfig.ConnConfig.Database
 	if !strings.HasSuffix(databaseName, "_test") {
 		t.Fatalf("refusing integration test database %q: name must end in _test", databaseName)
 	}
-	db, err := gorm.Open(postgres.Open(dsn), &gorm.Config{})
+	ctx := context.Background()
+	db, err := pgxpool.NewWithConfig(ctx, poolConfig)
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := db.Ping(ctx); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	t.Cleanup(db.Close)
 	return db
+}
+
+type tableNameRow struct {
+	TableName string `db:"table_name"`
+}
+
+type countRow struct {
+	Count int64 `db:"count"`
+}
+
+func insertIntegrationUser(t *testing.T, ctx context.Context, db *pgxpool.Pool, user model.User) *model.User {
+	t.Helper()
+	if err := db.QueryRow(ctx, `
+		INSERT INTO users (username, password_hash, status)
+		VALUES ($1, $2, $3)
+		RETURNING id`,
+		user.Username, user.PasswordHash, user.Status,
+	).Scan(&user.ID); err != nil {
+		t.Fatal(err)
+	}
+	return &user
+}
+
+func insertIntegrationPost(t *testing.T, ctx context.Context, db *pgxpool.Pool, post model.Post) *model.Post {
+	t.Helper()
+	if err := db.QueryRow(ctx, `
+		INSERT INTO posts (user_id, content, status)
+		VALUES ($1, $2, $3)
+		RETURNING id`,
+		post.UserID, post.Content, post.Status,
+	).Scan(&post.ID); err != nil {
+		t.Fatal(err)
+	}
+	return &post
+}
+
+func loadIntegrationBot(t *testing.T, ctx context.Context, db *pgxpool.Pool) *model.User {
+	t.Helper()
+	bot, err := selectRow[model.User](ctx, db, `
+		SELECT id, username, is_bot FROM users WHERE username = $1 AND is_bot = 1`,
+		model.ShareOBotUsername,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return bot
+}
+
+func cleanupIntegrationRows(t *testing.T, db *pgxpool.Pool, statement string, args ...any) {
+	t.Helper()
+	if _, err := db.Exec(context.Background(), statement, args...); err != nil {
+		t.Errorf("integration cleanup failed: %v", err)
+	}
 }
 
 func TestLightweightBaselineSchema(t *testing.T) {
 	db := openChatIntegrationDB(t)
+	ctx := context.Background()
 	expected := []string{
 		"bot_replies", "bot_task_outbox", "comment_likes", "comments", "conversation_members",
 		"conversations", "favorites", "follows", "likes", "messages", "notifications", "post_images",
 		"posts", "system_logs", "upload_artifacts", "users",
 	}
-	var tables []string
-	if err := db.Raw(`SELECT table_name FROM information_schema.tables
-		WHERE table_schema = 'public' AND table_type = 'BASE TABLE'`).Scan(&tables).Error; err != nil {
+	tableRows, err := selectRows[tableNameRow](ctx, db, `SELECT table_name FROM information_schema.tables
+		WHERE table_schema = 'public' AND table_type = 'BASE TABLE'`)
+	if err != nil {
 		t.Fatal(err)
+	}
+	tables := make([]string, len(tableRows))
+	for i := range tableRows {
+		tables[i] = tableRows[i].TableName
 	}
 	sort.Strings(tables)
 	if !reflect.DeepEqual(tables, expected) {
@@ -63,23 +125,27 @@ func TestLightweightBaselineSchema(t *testing.T) {
 		"conversations": {"type", "title", "owner_id"},
 	}
 	for table, columns := range removedColumns {
-		var count int64
-		if err := db.Raw(`SELECT COUNT(*) FROM information_schema.columns
-			WHERE table_schema = 'public' AND table_name = ? AND column_name IN ?`, table, columns).
-			Scan(&count).Error; err != nil {
+		count, err := selectRow[countRow](ctx, db, `SELECT COUNT(*) AS count FROM information_schema.columns
+			WHERE table_schema = 'public' AND table_name = $1 AND column_name = ANY($2::text[])`, table, columns)
+		if err != nil {
 			t.Fatal(err)
 		}
-		if count != 0 {
-			t.Fatalf("%s still contains %d removed columns", table, count)
+		if count.Count != 0 {
+			t.Fatalf("%s still contains %d removed columns", table, count.Count)
 		}
 	}
-	var botCount int64
-	if err := db.Model(&model.User{}).
-		Where("username = ? AND is_bot = 1 AND status = ?", "shareo_bot", model.UserStatusActive).
-		Count(&botCount).Error; err != nil || botCount != 1 {
-		t.Fatalf("fixed bot count=%d err=%v", botCount, err)
+	botCount, err := selectRow[countRow](ctx, db, `
+		SELECT COUNT(*) AS count FROM users
+		WHERE username = $1 AND is_bot = 1 AND status = $2`,
+		model.ShareOBotUsername, model.UserStatusActive,
+	)
+	if err != nil {
+		t.Fatal(err)
 	}
-	users, err := NewChatRepo(db).SearchActiveUsers(context.Background(), "shareo_bot", 0, 10)
+	if botCount.Count != 1 {
+		t.Fatalf("fixed bot count=%d err=%v", botCount.Count, err)
+	}
+	users, err := NewChatRepo(db).SearchActiveUsers(ctx, model.ShareOBotUsername, 0, 10)
 	if err != nil || len(users) != 1 || users[0].IsBot == 0 {
 		t.Fatalf("bot search result=%v err=%v", users, err)
 	}
@@ -93,26 +159,27 @@ func TestFavoriteRepoIsPrivateIdempotentAndFiltersInvisiblePosts(t *testing.T) {
 
 	ctx := context.Background()
 	stamp := time.Now().UnixNano()
-	owner := model.User{Username: fmt.Sprintf("fav_owner_%d", stamp), PasswordHash: "test", Status: model.UserStatusActive}
-	viewer := model.User{Username: fmt.Sprintf("fav_viewer_%d", stamp), PasswordHash: "test", Status: model.UserStatusActive}
-	if err := db.Create(&owner).Error; err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Create(&viewer).Error; err != nil {
-		t.Fatal(err)
-	}
-	posts := []model.Post{
-		{UserID: owner.ID, Content: "可见收藏", Status: model.StatusApproved},
-		{UserID: owner.ID, Content: "不可见收藏", Status: model.StatusRejected},
-	}
-	if err := db.Create(&posts).Error; err != nil {
-		t.Fatal(err)
+	owner := insertIntegrationUser(t, ctx, db, model.User{
+		Username: fmt.Sprintf("fav_owner_%d", stamp), PasswordHash: "test", Status: model.UserStatusActive,
+	})
+	viewer := insertIntegrationUser(t, ctx, db, model.User{
+		Username: fmt.Sprintf("fav_viewer_%d", stamp), PasswordHash: "test", Status: model.UserStatusActive,
+	})
+	posts := []*model.Post{
+		insertIntegrationPost(t, ctx, db, model.Post{
+			UserID: owner.ID, Content: "可见收藏", Status: model.StatusApproved,
+		}),
+		insertIntegrationPost(t, ctx, db, model.Post{
+			UserID: owner.ID, Content: "不可见收藏", Status: model.StatusRejected,
+		}),
 	}
 	t.Cleanup(func() {
-		db.Where("user_id IN ?", []int64{owner.ID, viewer.ID}).Delete(&model.Favorite{})
-		db.Delete(&posts)
-		db.Delete(&viewer)
-		db.Delete(&owner)
+		cleanupIntegrationRows(t, db, "DELETE FROM favorites WHERE user_id = ANY($1::bigint[])",
+			[]int64{owner.ID, viewer.ID})
+		cleanupIntegrationRows(t, db, "DELETE FROM posts WHERE id = ANY($1::bigint[])",
+			[]int64{posts[0].ID, posts[1].ID})
+		cleanupIntegrationRows(t, db, "DELETE FROM users WHERE id = ANY($1::bigint[])",
+			[]int64{owner.ID, viewer.ID})
 	})
 
 	repo := NewFavoriteRepo()
@@ -139,22 +206,17 @@ func TestBotReplyIsAtomicIdempotentAndFiltersCitations(t *testing.T) {
 	ctx := context.Background()
 	repo := NewChatRepo(db)
 	stamp := time.Now().UnixNano()
-	user := model.User{
+	user := insertIntegrationUser(t, ctx, db, model.User{
 		Username: fmt.Sprintf("bot_it_%d", stamp), PasswordHash: "test", Status: model.UserStatusActive,
-	}
-	if err := db.Create(&user).Error; err != nil {
-		t.Fatal(err)
-	}
-	var bot model.User
-	if err := db.Where("username = ? AND is_bot = 1", "shareo_bot").First(&bot).Error; err != nil {
-		t.Fatal(err)
-	}
-	posts := []model.Post{
-		{UserID: user.ID, Content: "可引用正文", Status: model.StatusApproved},
-		{UserID: user.ID, Content: "不可引用正文", Status: model.StatusRejected},
-	}
-	if err := db.Create(&posts).Error; err != nil {
-		t.Fatal(err)
+	})
+	bot := loadIntegrationBot(t, ctx, db)
+	posts := []*model.Post{
+		insertIntegrationPost(t, ctx, db, model.Post{
+			UserID: user.ID, Content: "可引用正文", Status: model.StatusApproved,
+		}),
+		insertIntegrationPost(t, ctx, db, model.Post{
+			UserID: user.ID, Content: "不可引用正文", Status: model.StatusRejected,
+		}),
 	}
 	conversation, err := repo.EnsureDM(ctx, user.ID, bot.ID)
 	if err != nil {
@@ -165,12 +227,13 @@ func TestBotReplyIsAtomicIdempotentAndFiltersCitations(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		db.Where("source_message_id = ?", source.ID).Delete(&model.BotReply{})
-		db.Where("conversation_id = ?", conversation.ID).Delete(&model.Message{})
-		db.Where("conversation_id = ?", conversation.ID).Delete(&model.ConversationMember{})
-		db.Delete(&model.Conversation{}, conversation.ID)
-		db.Delete(&posts)
-		db.Delete(&user)
+		cleanupIntegrationRows(t, db, "DELETE FROM bot_replies WHERE source_message_id = $1", source.ID)
+		cleanupIntegrationRows(t, db, "DELETE FROM messages WHERE conversation_id = $1", conversation.ID)
+		cleanupIntegrationRows(t, db, "DELETE FROM conversation_members WHERE conversation_id = $1", conversation.ID)
+		cleanupIntegrationRows(t, db, "DELETE FROM conversations WHERE id = $1", conversation.ID)
+		cleanupIntegrationRows(t, db, "DELETE FROM posts WHERE id = ANY($1::bigint[])",
+			[]int64{posts[0].ID, posts[1].ID})
+		cleanupIntegrationRows(t, db, "DELETE FROM users WHERE id = $1", user.ID)
 	})
 
 	reply, created, err := repo.CreateBotReply(ctx, source.ID, conversation.ID, "使用三脚架。", []model.BotCitation{
@@ -193,10 +256,13 @@ func TestBotReplyIsAtomicIdempotentAndFiltersCitations(t *testing.T) {
 	if err != nil || created || duplicate.ID != reply.ID || duplicate.Content != reply.Content {
 		t.Fatalf("duplicate=%v created=%v err=%v", duplicate, created, err)
 	}
-	var replyCount int64
-	db.Model(&model.BotReply{}).Where("source_message_id = ?", source.ID).Count(&replyCount)
-	if replyCount != 1 {
-		t.Fatalf("bot reply idempotency rows=%d", replyCount)
+	replyCount, err := selectRow[countRow](ctx, db,
+		"SELECT COUNT(*) AS count FROM bot_replies WHERE source_message_id = $1", source.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if replyCount.Count != 1 {
+		t.Fatalf("bot reply idempotency rows=%d", replyCount.Count)
 	}
 }
 
@@ -205,16 +271,10 @@ func TestBotTaskOutboxIsWrittenWithMessageAndCanBeReplayed(t *testing.T) {
 	ctx := context.Background()
 	repo := NewChatRepo(db)
 	stamp := time.Now().UnixNano()
-	user := model.User{
+	user := insertIntegrationUser(t, ctx, db, model.User{
 		Username: fmt.Sprintf("outbox_it_%d", stamp), PasswordHash: "test", Status: model.UserStatusActive,
-	}
-	if err := db.Create(&user).Error; err != nil {
-		t.Fatal(err)
-	}
-	var bot model.User
-	if err := db.Where("username = ? AND is_bot = 1", "shareo_bot").First(&bot).Error; err != nil {
-		t.Fatal(err)
-	}
+	})
+	bot := loadIntegrationBot(t, ctx, db)
 	conversation, err := repo.EnsureDM(ctx, user.ID, bot.ID)
 	if err != nil {
 		t.Fatal(err)
@@ -224,15 +284,16 @@ func TestBotTaskOutboxIsWrittenWithMessageAndCanBeReplayed(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		db.Where("message_id = ?", message.ID).Delete(&model.BotTaskOutbox{})
-		db.Where("conversation_id = ?", conversation.ID).Delete(&model.Message{})
-		db.Where("conversation_id = ?", conversation.ID).Delete(&model.ConversationMember{})
-		db.Delete(&model.Conversation{}, conversation.ID)
-		db.Delete(&user)
+		cleanupIntegrationRows(t, db, "DELETE FROM bot_task_outbox WHERE message_id = $1", message.ID)
+		cleanupIntegrationRows(t, db, "DELETE FROM messages WHERE conversation_id = $1", conversation.ID)
+		cleanupIntegrationRows(t, db, "DELETE FROM conversation_members WHERE conversation_id = $1", conversation.ID)
+		cleanupIntegrationRows(t, db, "DELETE FROM conversations WHERE id = $1", conversation.ID)
+		cleanupIntegrationRows(t, db, "DELETE FROM users WHERE id = $1", user.ID)
 	})
 
-	var task model.BotTaskOutbox
-	if err := db.Where("message_id = ?", message.ID).First(&task).Error; err != nil {
+	task, err := selectRow[model.BotTaskOutbox](ctx, db,
+		"SELECT * FROM bot_task_outbox WHERE message_id = $1", message.ID)
+	if err != nil {
 		t.Fatal(err)
 	}
 	if task.Status != "pending" || task.ConversationID != conversation.ID {
@@ -244,7 +305,9 @@ func TestBotTaskOutboxIsWrittenWithMessageAndCanBeReplayed(t *testing.T) {
 	if err := repo.MarkBotTaskPublished(ctx, task.ID); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.First(&task, task.ID).Error; err != nil {
+	task, err = selectRow[model.BotTaskOutbox](ctx, db,
+		"SELECT * FROM bot_task_outbox WHERE id = $1", task.ID)
+	if err != nil {
 		t.Fatal(err)
 	}
 	if task.Status != "published" || task.Attempts != 1 {
@@ -257,21 +320,24 @@ func TestChatRepositoryIntegration(t *testing.T) {
 	ctx := context.Background()
 	repo := NewChatRepo(db)
 	stamp := time.Now().UnixNano()
-	users := []model.User{
-		{Username: fmt.Sprintf("chat_it_%d_a", stamp), PasswordHash: "test", Status: model.UserStatusActive},
-		{Username: fmt.Sprintf("chat_it_%d_b", stamp), PasswordHash: "test", Status: model.UserStatusActive},
-		{Username: fmt.Sprintf("chat_it_%d_c", stamp), PasswordHash: "test", Status: model.UserStatusActive},
-	}
-	if err := db.Create(&users).Error; err != nil {
-		t.Fatal(err)
+	users := []*model.User{
+		insertIntegrationUser(t, ctx, db, model.User{
+			Username: fmt.Sprintf("chat_it_%d_a", stamp), PasswordHash: "test", Status: model.UserStatusActive,
+		}),
+		insertIntegrationUser(t, ctx, db, model.User{
+			Username: fmt.Sprintf("chat_it_%d_b", stamp), PasswordHash: "test", Status: model.UserStatusActive,
+		}),
+		insertIntegrationUser(t, ctx, db, model.User{
+			Username: fmt.Sprintf("chat_it_%d_c", stamp), PasswordHash: "test", Status: model.UserStatusActive,
+		}),
 	}
 	userIDs := []int64{users[0].ID, users[1].ID, users[2].ID}
 	dmKeyValue := dmKey(users[0].ID, users[1].ID)
 	t.Cleanup(func() {
-		db.Where("sender_id IN ?", userIDs).Delete(&model.Message{})
-		db.Where("user_id IN ?", userIDs).Delete(&model.ConversationMember{})
-		db.Where("dm_key = ?", dmKeyValue).Delete(&model.Conversation{})
-		db.Delete(&users)
+		cleanupIntegrationRows(t, db, "DELETE FROM messages WHERE sender_id = ANY($1::bigint[])", userIDs)
+		cleanupIntegrationRows(t, db, "DELETE FROM conversation_members WHERE user_id = ANY($1::bigint[])", userIDs)
+		cleanupIntegrationRows(t, db, "DELETE FROM conversations WHERE dm_key = $1", dmKeyValue)
+		cleanupIntegrationRows(t, db, "DELETE FROM users WHERE id = ANY($1::bigint[])", userIDs)
 	})
 
 	// Concurrent creation must converge on one DM with both members.
@@ -306,9 +372,13 @@ func TestChatRepositoryIntegration(t *testing.T) {
 			t.Fatalf("EnsureDM returned multiple IDs: %d and %d", dmID, id)
 		}
 	}
-	var memberCount int64
-	if err := db.Model(&model.ConversationMember{}).Where("conversation_id = ?", dmID).Count(&memberCount).Error; err != nil || memberCount != 2 {
-		t.Fatalf("DM member count=%d err=%v", memberCount, err)
+	memberCount, err := selectRow[countRow](ctx, db,
+		"SELECT COUNT(*) AS count FROM conversation_members WHERE conversation_id = $1", dmID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if memberCount.Count != 2 {
+		t.Fatalf("DM member count=%d", memberCount.Count)
 	}
 
 	first := &model.Message{ConversationID: dmID, SenderID: users[0].ID, Content: "first"}
@@ -329,11 +399,15 @@ func TestChatRepositoryIntegration(t *testing.T) {
 	if err := repo.UpdateReadMarker(ctx, dmID, users[0].ID, first.ID); err != nil {
 		t.Fatal(err)
 	}
-	var marker int64
-	if err := db.Model(&model.ConversationMember{}).
-		Where("conversation_id = ? AND user_id = ?", dmID, users[0].ID).
-		Pluck("last_read_message_id", &marker).Error; err != nil || marker != second.ID {
-		t.Fatalf("read marker regressed to %d, want %d, err=%v", marker, second.ID, err)
+	var marker struct {
+		LastReadMessageID int64 `db:"last_read_message_id"`
+	}
+	if err := db.QueryRow(ctx, `
+		SELECT last_read_message_id FROM conversation_members
+		WHERE conversation_id = $1 AND user_id = $2`,
+		dmID, users[0].ID,
+	).Scan(&marker.LastReadMessageID); err != nil || marker.LastReadMessageID != second.ID {
+		t.Fatalf("read marker regressed to %d, want %d, err=%v", marker.LastReadMessageID, second.ID, err)
 	}
 	after, err := repo.GetMessages(ctx, dmID, 0, first.ID, 10)
 	if err != nil || len(after) != 1 || after[0].ID != second.ID {
@@ -341,24 +415,34 @@ func TestChatRepositoryIntegration(t *testing.T) {
 	}
 
 	// A sender removed between authorization and insert must roll the message back.
-	if err := db.Where("conversation_id = ? AND user_id = ?", dmID, users[0].ID).Delete(&model.ConversationMember{}).Error; err != nil {
+	if _, err := db.Exec(ctx,
+		"DELETE FROM conversation_members WHERE conversation_id = $1 AND user_id = $2",
+		dmID, users[0].ID,
+	); err != nil {
 		t.Fatal(err)
 	}
 	rolledBack := &model.Message{ConversationID: dmID, SenderID: users[0].ID, Content: "must rollback"}
 	if err := repo.CreateMessage(ctx, rolledBack); err == nil {
 		t.Fatal("expected message transaction to fail without sender membership")
 	}
-	var rolledBackCount int64
-	db.Model(&model.Message{}).Where("conversation_id = ? AND content = ?", dmID, rolledBack.Content).Count(&rolledBackCount)
-	if rolledBackCount != 0 {
+	rolledBackCount, err := selectRow[countRow](ctx, db,
+		"SELECT COUNT(*) AS count FROM messages WHERE conversation_id = $1 AND content = $2",
+		dmID, rolledBack.Content,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rolledBackCount.Count != 0 {
 		t.Fatal("failed message transaction left a message behind")
 	}
 
-	var fkCount int64
-	if err := db.Raw(`SELECT COUNT(*) FROM information_schema.table_constraints
+	fkCount, err := selectRow[countRow](ctx, db, `SELECT COUNT(*) AS count FROM information_schema.table_constraints
 		WHERE constraint_schema = current_schema() AND constraint_type = 'FOREIGN KEY'
-		AND table_name IN ('conversation_members', 'messages')`).
-		Scan(&fkCount).Error; err != nil || fkCount != 4 {
-		t.Fatalf("baseline chat constraints=%d err=%v", fkCount, err)
+		AND table_name IN ('conversation_members', 'messages')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fkCount.Count != 4 {
+		t.Fatalf("baseline chat constraints=%d", fkCount.Count)
 	}
 }

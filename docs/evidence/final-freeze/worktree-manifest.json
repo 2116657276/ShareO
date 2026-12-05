@@ -13,10 +13,10 @@
     "commit": "not_performed"
   },
   "summary": {
-    "total_entries": 95,
+    "total_entries": 93,
     "temporary_evidence": 1,
     "authoritative_evidence": 11,
-    "scope_confirmation_required": 83,
+    "scope_confirmation_required": 81,
     "possible_sensitive_files": 12
   },
   "entries": [
@@ -37,13 +37,6 @@
       "status": " M",
       "classification": "source_or_docs_requires_scope_confirmation",
       "bytes": 7075,
-      "possible_sensitive_fields": []
-    },
-    {
-      "path": "TASK.md",
-      "status": " M",
-      "classification": "source_or_docs_requires_scope_confirmation",
-      "bytes": 2272,
       "possible_sensitive_fields": []
     },
     {
@@ -315,13 +308,6 @@
       "status": " M",
       "classification": "source_or_docs_requires_scope_confirmation",
       "bytes": 3953,
-      "possible_sensitive_fields": []
-    },
-    {
-      "path": "docs/resume-review.md",
-      "status": " M",
-      "classification": "source_or_docs_requires_scope_confirmation",
-      "bytes": 6494,
       "possible_sensitive_fields": []
     },
     {

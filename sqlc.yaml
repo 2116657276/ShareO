@@ -1,0 +1,13 @@
+version: "2"
+sql:
+  - engine: postgresql
+    schema:
+      - migrations/postgres/001_schema.sql
+      - migrations/postgres/004_upload_artifacts.sql
+    queries: db/queries
+    gen:
+      go:
+        package: sqlcgen
+        out: internal/repository/sqlcgen
+        sql_package: pgx/v5
+        emit_pointers_for_null_types: true

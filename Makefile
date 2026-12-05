@@ -8,7 +8,7 @@
 	test-integration test-integration-auto \
 	eval-ai eval-ai-machine eval-agent eval-agent-machine eval-post-search \
 	eval-image-search-local eval-ai-judge eval-dataset-audit \
-	worktree-manifest test-evidence-tools test-browser-smoke resume-audit final-evidence \
+	worktree-manifest test-evidence-tools test-browser-smoke evidence-audit final-evidence \
 	backfill-index reconcile-index bootstrap-postgres
 
 # Make targets use native PostgreSQL 17, Redis and MinIO. The isolated
@@ -159,7 +159,7 @@ test-evidence-tools:
 test-browser-smoke:
 	bash scripts/test_browser_smoke.sh
 
-resume-audit:
+evidence-audit:
 	python3 scripts/collect_final_evidence.py \
 		$(if $(RUN_ID),--run-id $(RUN_ID),) \
 		--ai-eval-runs $${AI_EVAL_RUNS:-3} \

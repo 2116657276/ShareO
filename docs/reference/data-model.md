@@ -2,7 +2,7 @@
 
 > 结构事实源：`migrations/postgres/001_schema.sql`、`migrations/postgres/002_vector.sql`、`migrations/postgres/003_session_version.sql` 与 `migrations/postgres/004_upload_artifacts.sql`
 
-这些脚本是按文件名顺序执行的 PostgreSQL 初始化/增量脚本；当前仓库尚未提供带版本表、校验和和回滚记录的迁移执行器。升级、重复执行和生产变更不能仅凭本页表结构说明判断，相关缺口由 `TASK.md` 的 `DATA-01` 跟踪。
+这些脚本是按文件名顺序执行的 PostgreSQL 初始化/增量脚本。当前仓库尚未提供带版本表、校验和和回滚记录的迁移执行器，因此升级、重复执行和生产变更不能仅凭本页表结构说明判断。
 
 ## PostgreSQL 17 业务表
 

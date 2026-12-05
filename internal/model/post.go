@@ -3,27 +3,25 @@ package model
 import "time"
 
 type Post struct {
-	ID            int64      `gorm:"primaryKey;autoIncrement" json:"id"`
-	UserID        int64      `gorm:"not null;index:idx_posts_user,priority:1" json:"user_id"`
-	Content       string     `gorm:"type:text" json:"content"`
-	CoverImage    string     `gorm:"type:varchar(500);default:''" json:"cover_image"`
-	ViewCount     int        `gorm:"default:0" json:"view_count"`
-	LikeCount     int        `gorm:"default:0" json:"like_count"`
-	CommentCount  int        `gorm:"default:0" json:"comment_count"`
-	Status        string     `gorm:"type:varchar(10);default:'pending';index:idx_posts_status,priority:1" json:"status"`
-	ReviewComment string     `gorm:"type:varchar(500);default:''" json:"review_comment"`
+	ID            int64      `json:"id"`
+	UserID        int64      `json:"user_id"`
+	Content       string     `json:"content"`
+	CoverImage    string     `json:"cover_image"`
+	ViewCount     int        `json:"view_count"`
+	LikeCount     int        `json:"like_count"`
+	CommentCount  int        `json:"comment_count"`
+	Status        string     `json:"status"`
+	ReviewComment string     `json:"review_comment"`
 	ReviewedBy    *int64     `json:"reviewed_by"`
 	ReviewedAt    *time.Time `json:"reviewed_at"`
-	IsDeleted     int8       `gorm:"default:0;index:idx_posts_deleted" json:"is_deleted"`
-	CreatedAt     time.Time  `gorm:"autoCreateTime;index:idx_posts_created,priority:1,sort:desc" json:"created_at"`
-	UpdatedAt     time.Time  `gorm:"autoUpdateTime" json:"updated_at"`
+	IsDeleted     int8       `json:"is_deleted"`
+	CreatedAt     time.Time  `json:"created_at"`
+	UpdatedAt     time.Time  `json:"updated_at"`
 
-	User            *User       `gorm:"foreignKey:UserID" json:"user,omitempty"`
-	Images          []PostImage `gorm:"foreignKey:PostID" json:"images,omitempty"`
-	Reviewer        *User       `gorm:"foreignKey:ReviewedBy" json:"reviewer,omitempty"`
-	FeaturedComment *Comment    `gorm:"-" json:"featured_comment,omitempty"`
-	IsLiked         bool        `gorm:"-" json:"is_liked"`
-	IsFavorited     bool        `gorm:"-" json:"is_favorited"`
+	User            *User       `json:"user,omitempty"`
+	Images          []PostImage `json:"images,omitempty"`
+	Reviewer        *User       `json:"reviewer,omitempty"`
+	FeaturedComment *Comment    `json:"featured_comment,omitempty"`
+	IsLiked         bool        `json:"is_liked"`
+	IsFavorited     bool        `json:"is_favorited"`
 }
-
-func (Post) TableName() string { return "posts" }

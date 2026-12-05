@@ -7,7 +7,6 @@ import (
 
 	"github.com/zhoujianlin/ShareO/internal/model"
 	"github.com/zhoujianlin/ShareO/internal/repository"
-	"gorm.io/gorm"
 )
 
 type SocialService struct {
@@ -192,7 +191,7 @@ func (s *SocialService) ToggleCommentLike(userID, commentID int64) (bool, int, e
 
 func (s *SocialService) DeleteComment(userID, commentID int64) error {
 	err := s.commentRepo.SoftDelete(commentID, userID)
-	if errors.Is(err, gorm.ErrRecordNotFound) {
+	if errors.Is(err, repository.ErrNotFound) {
 		return errors.New("评论不存在或无权删除")
 	}
 	return err

@@ -10,7 +10,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
 	"github.com/zhoujianlin/ShareO/internal/middleware"
 	"github.com/zhoujianlin/ShareO/internal/model"
@@ -53,20 +52,20 @@ func (h *ChatHandler) originAllowed(r *http.Request) bool {
 	return ok
 }
 
-func (h *ChatHandler) ServeWS(c *gin.Context) {
-	claims, _, err := middleware.AuthenticateRequest(c.Request, true)
+func (h *ChatHandler) ServeWS(w http.ResponseWriter, r *http.Request) {
+	claims, _, err := middleware.AuthenticateRequest(r, true)
 	if err != nil {
-		response.Unauthorized(c, "登录已失效，请重新登录")
+		response.Unauthorized(w, "登录已失效，请重新登录")
 		return
 	}
-	if err := h.chatSvc.ValidateUser(c.Request.Context(), claims.UserID); err != nil {
-		response.Unauthorized(c, "账号不可用，请重新登录")
+	if err := h.chatSvc.ValidateUser(r.Context(), claims.UserID); err != nil {
+		response.Unauthorized(w, "账号不可用，请重新登录")
 		return
 	}
 	upgrader := websocket.Upgrader{
 		ReadBufferSize: 1024, WriteBufferSize: 1024, CheckOrigin: h.originAllowed,
 	}
-	conn, err := upgrader.Upgrade(c.Writer, c.Request, nil)
+	conn, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		slog.Warn("websocket upgrade failed", "user_id", claims.UserID, "err", err)
 		return
@@ -89,130 +88,130 @@ func (h *ChatHandler) ServeWS(c *gin.Context) {
 	client.Start()
 }
 
-func (h *ChatHandler) ListConversations(c *gin.Context) {
-	conversations, err := h.chatSvc.ListConversations(c.Request.Context(), c.GetInt64("user_id"))
+func (h *ChatHandler) ListConversations(w http.ResponseWriter, r *http.Request) {
+	conversations, err := h.chatSvc.ListConversations(r.Context(), middleware.UserID(r))
 	if err != nil {
-		handleChatError(c, err)
+		handleChatError(w, err)
 		return
 	}
-	response.Success(c, service.ToPublicConversations(conversations))
+	response.Success(w, service.ToPublicConversations(conversations))
 }
 
-func (h *ChatHandler) CreateConversation(c *gin.Context) {
-	userID := c.GetInt64("user_id")
+func (h *ChatHandler) CreateConversation(w http.ResponseWriter, r *http.Request) {
+	userID := middleware.UserID(r)
 	var req struct {
 		UserID int64 `json:"user_id" binding:"required"`
 	}
-	if err := c.ShouldBindJSON(&req); err != nil {
-		response.BadRequest(c, "请求格式无效")
+	if err := bindJSON(r, &req); err != nil {
+		response.BadRequest(w, "请求格式无效")
 		return
 	}
-	conversation, err := h.chatSvc.EnsureDM(c.Request.Context(), userID, req.UserID)
+	conversation, err := h.chatSvc.EnsureDM(r.Context(), userID, req.UserID)
 	if err != nil {
-		handleChatError(c, err)
+		handleChatError(w, err)
 		return
 	}
-	response.Success(c, service.ToPublicConversationModel(conversation))
+	response.Success(w, service.ToPublicConversationModel(conversation))
 }
 
-func (h *ChatHandler) GetMessages(c *gin.Context) {
-	convID := getInt64Param(c, "id")
-	beforeID, ok := parsePositiveQuery(c, "before_id")
+func (h *ChatHandler) GetMessages(w http.ResponseWriter, r *http.Request) {
+	convID := getInt64Param(r, "id")
+	beforeID, ok := parsePositiveQuery(r, "before_id")
 	if !ok {
-		response.BadRequest(c, "before_id 必须为正整数")
+		response.BadRequest(w, "before_id 必须为正整数")
 		return
 	}
-	afterID, ok := parsePositiveQuery(c, "after_id")
+	afterID, ok := parsePositiveQuery(r, "after_id")
 	if !ok {
-		response.BadRequest(c, "after_id 必须为正整数")
+		response.BadRequest(w, "after_id 必须为正整数")
 		return
 	}
 	limit := 30
-	if raw := c.Query("limit"); raw != "" {
+	if raw := r.URL.Query().Get("limit"); raw != "" {
 		parsed, err := strconv.Atoi(raw)
 		if err != nil || parsed <= 0 || parsed > 100 {
-			response.BadRequest(c, "limit 必须为 1-100 的整数")
+			response.BadRequest(w, "limit 必须为 1-100 的整数")
 			return
 		}
 		limit = parsed
 	}
 	messages, err := h.chatSvc.GetMessages(
-		c.Request.Context(), convID, c.GetInt64("user_id"), beforeID, afterID, limit,
+		r.Context(), convID, middleware.UserID(r), beforeID, afterID, limit,
 	)
 	if err != nil {
-		handleChatError(c, err)
+		handleChatError(w, err)
 		return
 	}
-	response.Success(c, gin.H{"messages": service.ToPublicMessages(messages), "has_more": afterID == 0 && len(messages) >= limit})
+	response.Success(w, map[string]any{"messages": service.ToPublicMessages(messages), "has_more": afterID == 0 && len(messages) >= limit})
 }
 
-func (h *ChatHandler) SendMessage(c *gin.Context) {
+func (h *ChatHandler) SendMessage(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Content string       `json:"content" binding:"required"`
 		AIMode  model.AIMode `json:"ai_mode"`
 	}
-	if err := c.ShouldBindJSON(&req); err != nil {
-		response.BadRequest(c, "消息内容不能为空")
+	if err := bindJSON(r, &req); err != nil {
+		response.BadRequest(w, "消息内容不能为空")
 		return
 	}
 	message, err := h.chatSvc.SendMessage(
-		c.Request.Context(), c.GetInt64("user_id"), getInt64Param(c, "id"), req.Content, req.AIMode,
+		r.Context(), middleware.UserID(r), getInt64Param(r, "id"), req.Content, req.AIMode,
 	)
 	if err != nil {
-		handleChatError(c, err)
+		handleChatError(w, err)
 		return
 	}
-	response.Success(c, service.ToPublicMessage(message))
+	response.Success(w, service.ToPublicMessage(message))
 }
 
-func (h *ChatHandler) MarkRead(c *gin.Context) {
+func (h *ChatHandler) MarkRead(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		MessageID int64 `json:"message_id" binding:"required"`
 	}
-	if err := c.ShouldBindJSON(&req); err != nil {
-		response.BadRequest(c, "消息 ID 无效")
+	if err := bindJSON(r, &req); err != nil {
+		response.BadRequest(w, "消息 ID 无效")
 		return
 	}
 	if err := h.chatSvc.MarkRead(
-		c.Request.Context(), getInt64Param(c, "id"), c.GetInt64("user_id"), req.MessageID,
+		r.Context(), getInt64Param(r, "id"), middleware.UserID(r), req.MessageID,
 	); err != nil {
-		handleChatError(c, err)
+		handleChatError(w, err)
 		return
 	}
-	response.Success(c, nil)
+	response.Success(w, nil)
 }
 
-func (h *ChatHandler) UnreadCount(c *gin.Context) {
-	count, err := h.chatSvc.UnreadCount(c.Request.Context(), c.GetInt64("user_id"))
+func (h *ChatHandler) UnreadCount(w http.ResponseWriter, r *http.Request) {
+	count, err := h.chatSvc.UnreadCount(r.Context(), middleware.UserID(r))
 	if err != nil {
-		handleChatError(c, err)
+		handleChatError(w, err)
 		return
 	}
-	response.Success(c, gin.H{"total": count})
+	response.Success(w, map[string]any{"total": count})
 }
 
-func (h *ChatHandler) SearchUsers(c *gin.Context) {
+func (h *ChatHandler) SearchUsers(w http.ResponseWriter, r *http.Request) {
 	limit := 0
-	if raw := c.Query("limit"); raw != "" {
+	if raw := r.URL.Query().Get("limit"); raw != "" {
 		parsed, err := strconv.Atoi(raw)
 		if err != nil || parsed <= 0 {
-			response.BadRequest(c, "limit 必须为正整数")
+			response.BadRequest(w, "limit 必须为正整数")
 			return
 		}
 		limit = parsed
 	}
 	users, err := h.chatSvc.SearchUsers(
-		c.Request.Context(), c.Query("q"), c.GetInt64("user_id"), limit,
+		r.Context(), r.URL.Query().Get("q"), middleware.UserID(r), limit,
 	)
 	if err != nil {
-		handleChatError(c, err)
+		handleChatError(w, err)
 		return
 	}
-	response.Success(c, service.ToPublicUsers(users))
+	response.Success(w, service.ToPublicUsers(users))
 }
 
-func parsePositiveQuery(c *gin.Context, name string) (int64, bool) {
-	raw := c.Query(name)
+func parsePositiveQuery(r *http.Request, name string) (int64, bool) {
+	raw := r.URL.Query().Get(name)
 	if raw == "" {
 		return 0, true
 	}
@@ -220,28 +219,28 @@ func parsePositiveQuery(c *gin.Context, name string) (int64, bool) {
 	return value, err == nil && value > 0
 }
 
-func (h *ChatHandler) ChatPage(c *gin.Context) {
-	c.HTML(http.StatusOK, "chat.html", userData(c, gin.H{"title": "消息 - ShareO"}))
+func (h *ChatHandler) ChatPage(w http.ResponseWriter, r *http.Request) {
+	renderHTML(w, r, http.StatusOK, "chat.html", userData(r, map[string]any{"title": "消息 - ShareO"}))
 }
 
-func handleChatError(c *gin.Context, err error) {
+func handleChatError(w http.ResponseWriter, err error) {
 	message := "操作失败"
 	if _, detail, ok := strings.Cut(err.Error(), ": "); ok {
 		message = detail
 	}
 	switch {
 	case errors.Is(err, service.ErrChatCapacity):
-		response.Error(c, http.StatusTooManyRequests, response.ErrCodeRateLimit, message)
+		response.Error(w, http.StatusTooManyRequests, response.ErrCodeRateLimit, message)
 	case errors.Is(err, service.ErrChatInvalid):
-		response.BadRequest(c, message)
+		response.BadRequest(w, message)
 	case errors.Is(err, service.ErrChatForbidden):
-		response.Forbidden(c, message)
+		response.Forbidden(w, message)
 	case errors.Is(err, service.ErrChatNotFound):
-		response.NotFound(c, message)
+		response.NotFound(w, message)
 	case errors.Is(err, service.ErrChatConflict):
-		response.Conflict(c, message)
+		response.Conflict(w, message)
 	default:
 		slog.Error("chat operation failed", "err", err)
-		response.InternalError(c, "聊天服务暂时不可用")
+		response.InternalError(w, "聊天服务暂时不可用")
 	}
 }

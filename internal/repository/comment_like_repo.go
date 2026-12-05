@@ -1,16 +1,27 @@
 package repository
 
 import (
+	"context"
 	"errors"
 
-	"github.com/zhoujianlin/ShareO/internal/model"
-	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
+	"github.com/jackc/pgx/v5"
 )
 
 // CommentLikeRepo owns the comment_like row and the denormalized comment counter
 // in the same transaction, mirroring the existing post like repository.
 type CommentLikeRepo struct{}
+
+type commentLikeLookupRow struct {
+	ID int64 `db:"id"`
+}
+
+type commentLikeCountRow struct {
+	LikeCount int `db:"like_count"`
+}
+
+type likedCommentRow struct {
+	CommentID int64 `db:"comment_id"`
+}
 
 func NewCommentLikeRepo() *CommentLikeRepo { return &CommentLikeRepo{} }
 
@@ -18,35 +29,93 @@ func NewCommentLikeRepo() *CommentLikeRepo { return &CommentLikeRepo{} }
 func (r *CommentLikeRepo) Toggle(userID, commentID int64) (bool, int, error) {
 	var liked bool
 	var likeCount int
-	err := DB.Transaction(func(tx *gorm.DB) error {
-		var comment model.Comment
-		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
-			Where("id = ? AND is_deleted = 0", commentID).First(&comment).Error; err != nil {
+	ctx := context.Background()
+	err := pgx.BeginFunc(ctx, DB, func(tx pgx.Tx) error {
+		comment, err := selectRow[commentLikeCountRow](
+			ctx,
+			tx,
+			`SELECT like_count
+			 FROM comments
+			 WHERE id = $1 AND is_deleted = 0
+			 FOR UPDATE`,
+			commentID,
+		)
+		if err != nil {
 			return err
 		}
+		if comment == nil {
+			return ErrNotFound
+		}
 
-		var existing model.CommentLike
-		err := tx.Where("user_id = ? AND comment_id = ?", userID, commentID).First(&existing).Error
-		switch {
-		case err == nil:
-			if err := tx.Delete(&existing).Error; err != nil {
+		existing, err := selectRow[commentLikeLookupRow](
+			ctx,
+			tx,
+			`SELECT id
+			 FROM comment_likes
+			 WHERE user_id = $1 AND comment_id = $2
+			 FOR UPDATE`,
+			userID,
+			commentID,
+		)
+		if errors.Is(err, ErrNotFound) {
+			existing = nil
+			err = nil
+		}
+		if err != nil {
+			return err
+		}
+		if existing != nil {
+			tag, err := tx.Exec(
+				ctx,
+				`DELETE FROM comment_likes WHERE user_id = $1 AND comment_id = $2`,
+				userID,
+				commentID,
+			)
+			if err := requireAffected(tag, err); err != nil {
 				return err
 			}
 			liked = false
-		case errors.Is(err, gorm.ErrRecordNotFound):
-			if err := tx.Create(&model.CommentLike{UserID: userID, CommentID: commentID}).Error; err != nil {
+		} else {
+			_, err = tx.Exec(
+				ctx,
+				`INSERT INTO comment_likes (user_id, comment_id) VALUES ($1, $2)`,
+				userID,
+				commentID,
+			)
+			if err != nil {
 				return err
 			}
 			liked = true
-		default:
-			return err
 		}
 
-		if err := tx.Model(&model.Comment{}).Where("id = ?", commentID).
-			UpdateColumn("like_count", gorm.Expr("(SELECT COUNT(*) FROM comment_likes WHERE comment_id = ?)", commentID)).Error; err != nil {
+		tag, err := tx.Exec(
+			ctx,
+			`UPDATE comments
+			 SET like_count = (
+			     SELECT COUNT(*)
+			     FROM comment_likes
+			     WHERE comment_id = $1
+			 )
+			 WHERE id = $1`,
+			commentID,
+		)
+		if err := requireAffected(tag, err); err != nil {
 			return err
 		}
-		return tx.Model(&model.Comment{}).Where("id = ?", commentID).Pluck("like_count", &likeCount).Error
+		row, err := selectRow[commentLikeCountRow](
+			ctx,
+			tx,
+			`SELECT like_count FROM comments WHERE id = $1`,
+			commentID,
+		)
+		if err != nil {
+			return err
+		}
+		if row == nil {
+			return ErrNotFound
+		}
+		likeCount = row.LikeCount
+		return nil
 	})
 	return liked, likeCount, err
 }
@@ -56,12 +125,20 @@ func (r *CommentLikeRepo) GetUserLikedCommentIDs(userID int64, commentIDs []int6
 	if userID <= 0 || len(commentIDs) == 0 {
 		return result
 	}
-	var likes []model.CommentLike
-	if err := DB.Where("user_id = ? AND comment_id IN ?", userID, commentIDs).Find(&likes).Error; err != nil {
+	rows, err := selectRows[likedCommentRow](
+		context.Background(),
+		DB,
+		`SELECT comment_id
+		 FROM comment_likes
+		 WHERE user_id = $1 AND comment_id = ANY($2)`,
+		userID,
+		commentIDs,
+	)
+	if err != nil {
 		return result
 	}
-	for _, like := range likes {
-		result[like.CommentID] = true
+	for _, row := range rows {
+		result[row.CommentID] = true
 	}
 	return result
 }

@@ -2,63 +2,87 @@ package repository
 
 import (
 	"context"
-	"sort"
 
 	"github.com/zhoujianlin/ShareO/internal/model"
-	"gorm.io/gorm/clause"
 )
 
 type FavoriteRepo struct{}
 
 func NewFavoriteRepo() *FavoriteRepo { return &FavoriteRepo{} }
 
+type favoriteCountRow struct {
+	Count int64 `db:"count"`
+}
+
+type favoritePostIDRow struct {
+	PostID int64 `db:"post_id"`
+}
+
+type favoriteExistsRow struct {
+	Exists bool `db:"exists"`
+}
+
 func (r *FavoriteRepo) Ensure(ctx context.Context, userID, postID int64) error {
-	favorite := model.Favorite{UserID: userID, PostID: postID}
-	return DB.WithContext(ctx).Clauses(clause.OnConflict{DoNothing: true}).Create(&favorite).Error
+	_, err := DB.Exec(ctx, `
+		INSERT INTO favorites (user_id, post_id, created_at)
+		VALUES ($1, $2, now())
+		ON CONFLICT (user_id, post_id) DO NOTHING`, userID, postID)
+	return err
 }
 
 func (r *FavoriteRepo) Remove(ctx context.Context, userID, postID int64) error {
-	return DB.WithContext(ctx).Where("user_id = ? AND post_id = ?", userID, postID).
-		Delete(&model.Favorite{}).Error
+	_, err := DB.Exec(ctx, `
+		DELETE FROM favorites WHERE user_id = $1 AND post_id = $2`, userID, postID)
+	return err
 }
 
 func (r *FavoriteRepo) IsFavorited(ctx context.Context, userID, postID int64) bool {
-	var count int64
 	if userID <= 0 || postID <= 0 {
 		return false
 	}
-	if err := DB.WithContext(ctx).Model(&model.Favorite{}).
-		Where("user_id = ? AND post_id = ?", userID, postID).Count(&count).Error; err != nil {
-		return false
-	}
-	return count > 0
+	row, err := selectRow[favoriteExistsRow](ctx, DB, `
+		SELECT EXISTS (
+			SELECT 1 FROM favorites WHERE user_id = $1 AND post_id = $2
+		) AS exists`, userID, postID)
+	return err == nil && row.Exists
 }
 
 func (r *FavoriteRepo) ListVisible(ctx context.Context, userID int64, page, pageSize int) ([]model.Post, int64, error) {
-	var total int64
-	var postIDs []int64
-	query := DB.WithContext(ctx).Table("favorites AS f").
-		Joins("JOIN posts AS p ON p.id = f.post_id").
-		Where("f.user_id = ? AND p.is_deleted = 0 AND p.status = ?", userID, model.StatusApproved)
-	if err := query.Count(&total).Error; err != nil {
+	count, err := selectRow[favoriteCountRow](ctx, DB, `
+		SELECT count(*)::bigint AS count
+		FROM favorites AS f
+		JOIN posts AS p ON p.id = f.post_id
+		WHERE f.user_id = $1 AND p.is_deleted = 0 AND p.status = $2`,
+		userID, model.StatusApproved)
+	if err != nil {
 		return nil, 0, err
 	}
-	if err := query.Order("f.created_at DESC, f.id DESC").
-		Offset((page-1)*pageSize).Limit(pageSize).Pluck("f.post_id", &postIDs).Error; err != nil {
+
+	rows, err := selectRows[favoritePostIDRow](ctx, DB, `
+		SELECT f.post_id
+		FROM favorites AS f
+		JOIN posts AS p ON p.id = f.post_id
+		WHERE f.user_id = $1 AND p.is_deleted = 0 AND p.status = $2
+		ORDER BY f.created_at DESC, f.id DESC
+		OFFSET $3 LIMIT $4`,
+		userID, model.StatusApproved, (page-1)*pageSize, pageSize)
+	if err != nil {
 		return nil, 0, err
 	}
-	if len(postIDs) == 0 {
-		return []model.Post{}, total, nil
+	if len(rows) == 0 {
+		return []model.Post{}, count.Count, nil
 	}
-	var posts []model.Post
-	if err := DB.WithContext(ctx).Where("id IN ? AND is_deleted = 0 AND status = ?", postIDs, model.StatusApproved).
-		Preload("User").Preload("Images").Find(&posts).Error; err != nil {
+
+	postIDs := make([]int64, len(rows))
+	for index, row := range rows {
+		postIDs[index] = row.PostID
+	}
+	posts, err := approvedPostsByID(ctx, DB, postIDs)
+	if err != nil {
 		return nil, 0, err
 	}
-	order := make(map[int64]int, len(postIDs))
-	for index, postID := range postIDs {
-		order[postID] = index
+	if posts == nil {
+		posts = []model.Post{}
 	}
-	sort.Slice(posts, func(i, j int) bool { return order[posts[i].ID] < order[posts[j].ID] })
-	return posts, total, nil
+	return posts, count.Count, nil
 }

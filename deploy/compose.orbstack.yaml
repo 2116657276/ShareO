@@ -23,7 +23,7 @@ x-ai-environment: &ai-environment
   SHAREO_AI_EMBEDDING_CONCURRENCY: ${SHAREO_AI_EMBEDDING_CONCURRENCY:-1}
   SHAREO_AI_EMBEDDING_WARMUP: "false"
   SHAREO_AI_BOT_RECLAIM_INTERVAL_MS: ${SHAREO_AI_BOT_RECLAIM_INTERVAL_MS:-2000}
-  SHAREO_AI_BOT_MIN_IDLE_TIME_MS: ${SHAREO_AI_BOT_MIN_IDLE_TIME_MS:-2000}
+  SHAREO_AI_BOT_MIN_IDLE_TIME_MS: ${SHAREO_AI_BOT_MIN_IDLE_TIME_MS:-35000}
   SHAREO_AI_LLM_BASE_URL: ${SHAREO_AI_LLM_BASE_URL:-}
   SHAREO_AI_LLM_API_KEY: ${SHAREO_AI_LLM_API_KEY:-}
   SHAREO_AI_LLM_MODEL: ${SHAREO_AI_LLM_MODEL:-deepseek-chat}
@@ -33,7 +33,7 @@ x-ai-environment: &ai-environment
   HTTP_PROXY: ${SHAREO_AI_HTTP_PROXY:-}
   HTTPS_PROXY: ${SHAREO_AI_HTTPS_PROXY:-}
   ALL_PROXY: ${SHAREO_AI_ALL_PROXY:-}
-  NO_PROXY: ${SHAREO_AI_NO_PROXY:-localhost,127.0.0.1,::1,app,redis,postgres,minio,ai-service}
+  NO_PROXY: ${SHAREO_AI_NO_PROXY:-localhost,127.0.0.1,::1,app,redis,postgres,minio,ai-service,llm-fixture}
 
 services:
   postgres:
@@ -113,7 +113,6 @@ services:
     restart: unless-stopped
 
   app:
-    platform: linux/arm64
     image: ${SHAREO_ORBSTACK_APP_IMAGE:-shareo-orbstack-app:latest}
     build:
       context: ..
@@ -160,7 +159,6 @@ services:
     restart: unless-stopped
 
   ai-service:
-    platform: linux/arm64
     image: ${SHAREO_ORBSTACK_AI_IMAGE:-shareo-orbstack-ai:local}
     build: *ai-build
     environment: *ai-environment
@@ -184,7 +182,6 @@ services:
     restart: unless-stopped
 
   llm-fixture:
-    platform: linux/arm64
     image: ${SHAREO_ORBSTACK_AI_IMAGE:-shareo-orbstack-ai:local}
     build: *ai-build
     profiles: ["fixture"]
@@ -204,7 +201,6 @@ services:
     restart: unless-stopped
 
   ai-warmup:
-    platform: linux/arm64
     profiles: ["warmup"]
     image: ${SHAREO_ORBSTACK_AI_IMAGE:-shareo-orbstack-ai:local}
     build: *ai-build

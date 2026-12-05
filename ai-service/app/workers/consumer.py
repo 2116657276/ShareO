@@ -1,4 +1,4 @@
-"""Redis Stream consumer with XREADGROUP, XAUTOCLAIM, and XACK support."""
+"""Redis Stream consumer with ownership heartbeats, reclaim, and ACK support."""
 
 import asyncio
 import logging
@@ -12,6 +12,24 @@ from redis.exceptions import ResponseError
 logger = logging.getLogger(__name__)
 
 Handler = Callable[[str, dict[str, Any]], Awaitable[None]]
+
+OWNERSHIP_RENEW_SCRIPT = """
+local pending = redis.call('XPENDING', KEYS[1], KEYS[2], ARGV[1], ARGV[1], 1)
+if #pending == 0 or pending[1][2] ~= ARGV[2] then
+    return 0
+end
+return #redis.call(
+    'XCLAIM', KEYS[1], KEYS[2], ARGV[2], 0, ARGV[1], 'JUSTID'
+)
+"""
+
+OWNERSHIP_ACK_SCRIPT = """
+local pending = redis.call('XPENDING', KEYS[1], KEYS[2], ARGV[1], ARGV[1], 1)
+if #pending == 0 or pending[1][2] ~= ARGV[2] then
+    return 0
+end
+return redis.call('XACK', KEYS[1], KEYS[2], ARGV[1])
+"""
 
 
 class StreamConsumer:
@@ -27,7 +45,15 @@ class StreamConsumer:
         reclaim_interval_ms: int = 10_000,
         min_idle_time_ms: int = 30_000,
         dead_letter_handler: Handler | None = None,
+        batch_size: int = 10,
+        ownership_heartbeat_ms: int | None = None,
     ):
+        if batch_size < 1:
+            raise ValueError("batch_size must be positive")
+        if ownership_heartbeat_ms is not None and ownership_heartbeat_ms < 1:
+            raise ValueError("ownership_heartbeat_ms must be positive")
+        if ownership_heartbeat_ms is not None and ownership_heartbeat_ms >= min_idle_time_ms:
+            raise ValueError("ownership_heartbeat_ms must be less than min_idle_time_ms")
         self.redis = redis
         self.stream = stream
         self.group = group
@@ -36,6 +62,8 @@ class StreamConsumer:
         self.reclaim_interval_ms = reclaim_interval_ms
         self.min_idle_time_ms = min_idle_time_ms
         self.dead_letter_handler = dead_letter_handler
+        self.batch_size = batch_size
+        self.ownership_heartbeat_ms = ownership_heartbeat_ms
         self._running = False
 
     async def ensure_group(self):
@@ -55,39 +83,148 @@ class StreamConsumer:
         value = pending[0].get("times_delivered", pending[0].get(b"times_delivered", 1))
         return int(value)
 
+    async def _renew_ownership(self, msg_id: str) -> bool:
+        renewed = await self.redis.eval(
+            OWNERSHIP_RENEW_SCRIPT,
+            2,
+            self.stream,
+            self.group,
+            msg_id,
+            self.consumer,
+        )
+        return bool(renewed)
+
+    async def _ack_if_owned(self, msg_id: str) -> bool:
+        if self.ownership_heartbeat_ms is None:
+            await self.redis.xack(self.stream, self.group, msg_id)
+            return True
+        acknowledged = await self.redis.eval(
+            OWNERSHIP_ACK_SCRIPT,
+            2,
+            self.stream,
+            self.group,
+            msg_id,
+            self.consumer,
+        )
+        return bool(acknowledged)
+
+    async def _heartbeat_ownership(self, msg_id: str, ownership_lost: asyncio.Event):
+        while True:
+            await asyncio.sleep(self.ownership_heartbeat_ms / 1000)
+            try:
+                if not await self._renew_ownership(msg_id):
+                    ownership_lost.set()
+                    logger.warning(
+                        "ownership lost during processing stream=%s id=%s consumer=%s",
+                        self.stream,
+                        msg_id,
+                        self.consumer,
+                    )
+                    return
+            except Exception:
+                ownership_lost.set()
+                logger.exception(
+                    "ownership renewal failed stream=%s id=%s consumer=%s",
+                    self.stream,
+                    msg_id,
+                    self.consumer,
+                )
+                return
+
     async def _process_message(self, handler: Handler, msg_id: str, fields: dict[str, Any]):
+        ownership_lost = asyncio.Event()
+        heartbeat_task: asyncio.Task | None = None
+        if self.ownership_heartbeat_ms is not None:
+            try:
+                if not await self._renew_ownership(msg_id):
+                    logger.warning(
+                        "ownership lost before processing stream=%s id=%s consumer=%s",
+                        self.stream,
+                        msg_id,
+                        self.consumer,
+                    )
+                    return
+            except Exception:
+                logger.exception(
+                    "ownership verification failed stream=%s id=%s consumer=%s",
+                    self.stream,
+                    msg_id,
+                    self.consumer,
+                )
+                return
+            heartbeat_task = asyncio.create_task(
+                self._heartbeat_ownership(msg_id, ownership_lost),
+                name=f"stream-ownership:{self.stream}:{msg_id}",
+            )
         try:
-            await handler(msg_id, fields)
-        except Exception:
-            attempts = await self._delivery_count(msg_id)
-            if self.max_retries is not None and attempts >= self.max_retries + 1:
-                if self.dead_letter_handler is not None:
-                    try:
-                        await self.dead_letter_handler(msg_id, fields)
-                    except Exception:
-                        logger.exception(
-                            "dead-letter handler failed; message remains pending stream=%s id=%s",
+            try:
+                await handler(msg_id, fields)
+            except Exception:
+                if ownership_lost.is_set():
+                    logger.warning(
+                        "discarding failed result after ownership loss stream=%s id=%s",
+                        self.stream,
+                        msg_id,
+                    )
+                    return
+                attempts = await self._delivery_count(msg_id)
+                if self.max_retries is not None and attempts >= self.max_retries + 1:
+                    if self.dead_letter_handler is not None:
+                        try:
+                            await self.dead_letter_handler(msg_id, fields)
+                        except Exception:
+                            logger.exception(
+                                "dead-letter handler failed; message remains pending "
+                                "stream=%s id=%s",
+                                self.stream,
+                                msg_id,
+                            )
+                            return
+                    if ownership_lost.is_set():
+                        logger.warning(
+                            "skipping ACK after ownership loss stream=%s id=%s",
                             self.stream,
                             msg_id,
                         )
                         return
-                logger.exception(
-                    "dropping message after retries stream=%s id=%s attempts=%d fields=%r",
+                    logger.exception(
+                        "dropping message after retries stream=%s id=%s attempts=%d fields=%r",
+                        self.stream,
+                        msg_id,
+                        attempts,
+                        fields,
+                    )
+                    if not await self._ack_if_owned(msg_id):
+                        logger.warning(
+                            "message ownership changed before ACK stream=%s id=%s",
+                            self.stream,
+                            msg_id,
+                        )
+                else:
+                    logger.exception(
+                        "message remains pending stream=%s id=%s attempts=%d",
+                        self.stream,
+                        msg_id,
+                        attempts,
+                    )
+                return
+            if ownership_lost.is_set():
+                logger.warning(
+                    "skipping ACK after ownership loss stream=%s id=%s",
                     self.stream,
                     msg_id,
-                    attempts,
-                    fields,
                 )
-                await self.redis.xack(self.stream, self.group, msg_id)
-            else:
-                logger.exception(
-                    "message remains pending stream=%s id=%s attempts=%d",
+                return
+            if not await self._ack_if_owned(msg_id):
+                logger.warning(
+                    "message ownership changed before ACK stream=%s id=%s",
                     self.stream,
                     msg_id,
-                    attempts,
                 )
-            return
-        await self.redis.xack(self.stream, self.group, msg_id)
+        finally:
+            if heartbeat_task is not None:
+                heartbeat_task.cancel()
+                await asyncio.gather(heartbeat_task, return_exceptions=True)
 
     async def reclaim_pending(self, handler: Handler):
         """Claim idle pending messages and process the claimed payloads immediately."""
@@ -97,7 +234,7 @@ class StreamConsumer:
             self.consumer,
             min_idle_time=self.min_idle_time_ms,
             start_id="0-0",
-            count=10,
+            count=self.batch_size,
         )
         messages = claimed[1]
         if messages:
@@ -123,7 +260,7 @@ class StreamConsumer:
                     self.group,
                     self.consumer,
                     {self.stream: ">"},
-                    count=10,
+                    count=self.batch_size,
                     block=5000,
                 )
                 if not results:

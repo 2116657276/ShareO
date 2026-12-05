@@ -1,9 +1,14 @@
+import asyncio
 from unittest.mock import AsyncMock
 
 import pytest
 from redis.exceptions import ResponseError
 
-from app.workers.consumer import StreamConsumer
+from app.workers.consumer import (
+    OWNERSHIP_ACK_SCRIPT,
+    OWNERSHIP_RENEW_SCRIPT,
+    StreamConsumer,
+)
 
 
 def make_consumer(redis: AsyncMock, **kwargs) -> StreamConsumer:
@@ -145,6 +150,31 @@ async def test_restart_reclaims_pending_before_reading_new_messages():
 
 
 @pytest.mark.asyncio
+async def test_single_message_batch_limits_read_and_reclaim_prefetch():
+    redis = AsyncMock()
+    redis.xautoclaim.return_value = ("0-0", [], [])
+    consumer = make_consumer(redis, batch_size=1)
+
+    async def read_group(*_args, **_kwargs):
+        consumer.stop()
+        return []
+
+    redis.xreadgroup.side_effect = read_group
+
+    await consumer.run(AsyncMock())
+
+    redis.xautoclaim.assert_awaited_once_with(
+        "events",
+        "workers",
+        "worker-1",
+        min_idle_time=30_000,
+        start_id="0-0",
+        count=1,
+    )
+    assert redis.xreadgroup.await_args.kwargs["count"] == 1
+
+
+@pytest.mark.asyncio
 async def test_nogroup_recreates_consumer_group_after_redis_reset(monkeypatch):
     redis = AsyncMock()
     redis.xautoclaim.return_value = ("0-0", [], [])
@@ -167,3 +197,70 @@ async def test_nogroup_recreates_consumer_group_after_redis_reset(monkeypatch):
 
     assert redis.xgroup_create.await_count == 2
     sleep.assert_awaited_once_with(1)
+
+
+@pytest.mark.asyncio
+async def test_ownership_heartbeat_covers_handler_and_atomic_ack():
+    redis = AsyncMock()
+    handler_started = asyncio.Event()
+    release_handler = asyncio.Event()
+    renewal_during_handler = asyncio.Event()
+    events: list[str] = []
+    renewals = 0
+
+    async def handler(*_args):
+        events.append("handler-start")
+        handler_started.set()
+        await release_handler.wait()
+        events.append("handler-end")
+
+    async def evaluate(script, _numkeys, _stream, _group, _msg_id, _consumer):
+        nonlocal renewals
+        if script == OWNERSHIP_RENEW_SCRIPT:
+            renewals += 1
+            events.append("renew")
+            if renewals == 2:
+                renewal_during_handler.set()
+            return 1
+        assert script == OWNERSHIP_ACK_SCRIPT
+        events.append("ack")
+        return 1
+
+    redis.eval.side_effect = evaluate
+    consumer = make_consumer(redis, ownership_heartbeat_ms=10)
+    processing = asyncio.create_task(
+        consumer._process_message(handler, "6-0", {"value": "long-running"})
+    )
+
+    await handler_started.wait()
+    await renewal_during_handler.wait()
+    assert "ack" not in events
+    release_handler.set()
+    await processing
+
+    assert events.index("handler-end") < events.index("ack")
+    assert "XPENDING" in OWNERSHIP_RENEW_SCRIPT
+    assert "XCLAIM" in OWNERSHIP_RENEW_SCRIPT
+    assert "JUSTID" in OWNERSHIP_RENEW_SCRIPT
+    redis.xack.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_ownership_loss_prevents_ack():
+    redis = AsyncMock()
+    redis.eval.return_value = 0
+    handler = AsyncMock()
+    consumer = make_consumer(redis, ownership_heartbeat_ms=10)
+
+    await consumer._process_message(handler, "7-0", {"value": "stolen"})
+
+    handler.assert_not_awaited()
+    redis.eval.assert_awaited_once_with(
+        OWNERSHIP_RENEW_SCRIPT,
+        2,
+        "events",
+        "workers",
+        "7-0",
+        "worker-1",
+    )
+    redis.xack.assert_not_awaited()

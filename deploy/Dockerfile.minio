@@ -1,8 +1,8 @@
-FROM golang:1.25.1-alpine AS builder
+FROM golang:1.26.11-alpine@sha256:ecb67f987aa1a57794c91d19ade7ae0209f2f0f5496aaef9e6ae85ddf92d02ab AS builder
 
 ARG MINIO_RELEASE=RELEASE.2025-10-15T17-29-55Z
-ARG TARGETOS=linux
-ARG TARGETARCH=arm64
+ARG TARGETOS
+ARG TARGETARCH
 ARG HTTP_PROXY
 ARG HTTPS_PROXY
 ARG ALL_PROXY
@@ -17,13 +17,18 @@ ENV CGO_ENABLED=0 \
 RUN export HTTP_PROXY="$HTTP_PROXY" HTTPS_PROXY="$HTTPS_PROXY" ALL_PROXY="$ALL_PROXY" NO_PROXY="$NO_PROXY" \
     && go install "github.com/minio/minio@${MINIO_RELEASE}"
 
-FROM alpine:3.22
+FROM alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f
 
-RUN apk add --no-cache ca-certificates
+RUN apk add --no-cache ca-certificates \
+    && addgroup -S -g 10001 minio \
+    && adduser -S -D -u 10001 -G minio minio \
+    && mkdir -p /data \
+    && chown minio:minio /data
 
 COPY --from=builder /go/bin/minio /usr/local/bin/minio
 
 ENV MINIO_UPDATE=off
+USER 10001:10001
 EXPOSE 9000
 
 ENTRYPOINT ["minio"]

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Browser smoke for the resume-level local audit.
+# Browser smoke for the local stack.
 # The browser itself performs the user-facing operations; curl is used only
 # after the flow to disable the two temporary accounts.
 set -u
@@ -40,15 +40,15 @@ ARTIFACT_DIR="${SHAREO_BROWSER_ARTIFACT_DIR:-$PROJECT_DIR/output/playwright/$RUN
 SUMMARY="${SHAREO_BROWSER_OUTPUT:-$ARTIFACT_DIR/browser-smoke.json}"
 NPM_CACHE="$PROJECT_DIR/.cache/shareo/npm"
 PLAYWRIGHT_DAEMON_DIR="$PROJECT_DIR/.cache/shareo/playwright-daemon"
-PWCLI="${PLAYWRIGHT_CLI:-$HOME/.codex/skills/playwright/scripts/playwright_cli.sh}"
+PWCLI="${PLAYWRIGHT_CLI:-playwright-cli}"
 mkdir -p "$ARTIFACT_DIR"
 mkdir -p "$PLAYWRIGHT_DAEMON_DIR"
 STARTED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 STARTED_MS="$(python3 -c 'import time; print(int(time.time() * 1000))')"
 
 SUFFIX="$(python3 -c 'import time; print(str(time.time_ns())[-10:])')"
-USER_A="resume-smoke-a-$SUFFIX"
-USER_B="resume-smoke-b-$SUFFIX"
+USER_A="browser-smoke-a-$SUFFIX"
+USER_B="browser-smoke-b-$SUFFIX"
 EMAIL_A="$USER_A@shareo.local"
 EMAIL_B="$USER_B@shareo.local"
 USER_A_ID=""
@@ -168,7 +168,8 @@ copy_trace_bundle() {
     done
 }
 
-if [ ! -x "$PWCLI" ]; then
+if ! command -v "$PWCLI" >/dev/null 2>&1; then
+    printf '%s\n' 'Install playwright-cli on PATH or set PLAYWRIGHT_CLI to an executable.' >&2
     FAIL_COUNT=$((FAIL_COUNT + 1))
     FAILURES="${FAILURES}playwright-cli-not-found,"
     exit 1
@@ -301,7 +302,7 @@ step user-a agent-safety-trace 'async (page) => {
 
 step user-a empty-state 'async (page) => {
     await page.goto("'"$BASE"'/search/images?mode=images");
-    await page.locator("#searchWorkspaceQuery").fill("不存在的火星基地影像 resume-smoke");
+    await page.locator("#searchWorkspaceQuery").fill("不存在的火星基地影像 browser-smoke");
     await page.locator("#searchWorkspaceForm").evaluate(form => form.requestSubmit());
     await page.locator("#imageSearchEmpty").waitFor({state: "visible", timeout: 20000});
 }'

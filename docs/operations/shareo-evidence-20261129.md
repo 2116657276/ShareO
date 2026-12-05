@@ -43,7 +43,7 @@ Go 将用户消息与 Bot outbox 在同一个 PostgreSQL 事务中提交。投�
 
 ## 复现入口
 
-按[隔离运行手册](runbook.md)和[三分钟演示](orbstack-demo.md#3-分钟面试演示)准备独立 Compose 项目、端口和数据卷。使用新合成账号及帖子。演示使用 Compose 的 `fixture` profile，在 `ai-service` 目录执行以下命令。
+按[隔离运行手册](runbook.md)和[三分钟演示](orbstack-demo.md#3-分钟演示)准备独立 Compose 项目、端口和数据卷。使用新合成账号及帖子。演示使用 Compose 的 `fixture` profile，在 `ai-service` 目录执行以下命令。
 
 ```sh
 uv run --frozen python ../scripts/orbstack_smoke.py init --demo

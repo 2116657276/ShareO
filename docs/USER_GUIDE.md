@@ -4,7 +4,7 @@
 
 ## 第一次运行
 
-先准备 Go 1.25.1+、Python 3.12、`uv`、Homebrew PostgreSQL 17（含 pgvector）、Redis 和 MinIO。然后在项目根目录执行：
+先准备 Go `1.26.11`、Python 3.12、`uv`、Homebrew PostgreSQL 17（含 pgvector）、Redis 和 MinIO。Go 服务使用 Chi v5 路由、pgx v5 / pgxpool 和 sqlc。然后在项目根目录执行：
 
 ```bash
 brew install postgresql@17 pgvector redis minio
@@ -12,6 +12,17 @@ brew services start postgresql@17
 brew services start redis
 cp config.yaml.example config.yaml
 cp .env.example .env
+```
+
+在执行 `make bootstrap-postgres` 前，先在本机 `.env` 中填写并核对数据库配置：
+
+- 为 `SHAREO_DB_PASSWORD`（Go 应用角色）和 `SHAREO_AI_DB_PASSWORD`（AI 角色）分别生成并填写独立随机密码，例如各运行一次 `openssl rand -hex 24`。
+- 用 `SHAREO_PG_HOST`、`SHAREO_PG_PORT` 和 `SHAREO_PG_DATABASE` 指定要初始化的本机实例与库名。Go 的 `config.yaml` 中数据库地址、端口、库名和用户名应与 `.env` 及 `SHAREO_DB_USER` 一致，密码留在 `.env`。如果显式设置 `SHAREO_AI_DATABASE_URL`，它也应连接同一实例与库名，并使用 `SHAREO_AI_DB_USER` 和对应密码。修改默认地址或端口时，需同步设置该 AI 连接串。
+- 管理员默认使用当前系统用户名。若本机数据库要求显式指定管理员或密码，填写 `SHAREO_PG_ADMIN_USER` 或 `SHAREO_PG_ADMIN_PASSWORD`。
+
+确认配置后执行：
+
+```bash
 make bootstrap-postgres
 ```
 
@@ -24,7 +35,7 @@ make bootstrap-postgres
 
 不要把 `.env`、API Key、Token、个人图片或模型权重提交到 Git。
 
-以上配置适用于原生开发入口。需要容器环境时，按 [OrbStack 隔离试跑](operations/runbook.md#orbstack-隔离试跑) 准备独立配置与数据。
+以上配置适用于原生开发入口。需要容器环境时，按 [Docker Compose 隔离试跑](operations/runbook.md#docker-compose-隔离试跑) 准备独立配置与数据。
 
 ## 日常启动与关闭
 
@@ -73,7 +84,7 @@ SHAREO_STOP_BREW_SERVICES=1 make down
 | `make local-infra-down` | 停止由 ShareO 管理的 MinIO；Homebrew 服务默认保留。 |
 | `make dev-local` | 启动本机依赖、Go 和 AI 服务，但不执行完整模型预热，也不自动打开网页。 |
 | `make warm-ai` | 在服务已启动后预热模型并检查 AI readiness。 |
-| `make check` | 执行 Go、Python、Shell 和文档检查；当前证据归档尚未完成三轮收口时，文档证据门禁会明确报告阻塞原因。 |
+| `make check` | 执行 Go、Python、Shell 和公开文档检查；私有语料证据检查默认关闭。 |
 | `make test-api` | 执行 HTTP API、聊天和 Agent 边界回归；测试账号和测试对象会按脚本清理。 |
 | `make test-integration-auto` | 使用本机 PostgreSQL/pgvector、Redis 执行隔离集成测试，临时数据库保留供检查。 |
 | `make reconcile-index` | 只读检查 PostgreSQL/MinIO 与 pgvector 派生索引是否一致。 |
@@ -81,15 +92,15 @@ SHAREO_STOP_BREW_SERVICES=1 make down
 
 ## 评测与测试
 
-日常使用只需要 `make up` 和 `make down`；修改代码或准备答辩演示时，再按需执行：
+日常使用只需要 `make up` 和 `make down`；修改代码或准备完整链路演示时，再按需执行：
 
 ```bash
-SHAREO_SKIP_CURRENT_EVIDENCE=1 make check
+make check
 make test-api
 make test-integration-auto
 ```
 
-`make check` 会额外执行 Final Freeze 证据门禁；只有完成新的权威运行号、三轮 AI 复评和稳定源码指纹后才应要求它全量通过。日常代码回归使用上面的跳过当前证据选项，不要删改历史证据来绕过门禁。
+`make check` 默认检查公开文档、Git 工作树中的内部文档和危险私人路径。需要核验 47 张私有图片语料及其 Final Freeze 运行号时，执行 `SHAREO_ENABLE_PRIVATE_EVIDENCE=1 python3 scripts/check_docs.py`。
 
 需要生成当前本机图片语料时：
 
@@ -99,13 +110,13 @@ make prepare-search-eval
 make prepare-current-ai-eval VERSION=v2
 ```
 
-`local-photo-seed` 会修改本机数据库、对象存储和向量索引，只在确认当前环境是 ShareO 专用环境时执行。完整 RAG/Agent 评测和 Final Freeze 证据归档属于开发审查流程，详见[评测规范](eval/README.md)和[工程审查](REVIEW.md)。
+`local-photo-seed` 会修改本机数据库、对象存储和向量索引，只在确认当前环境是 ShareO 专用环境时执行。完整 RAG/Agent 评测和 Final Freeze 证据归档属于历史评测流程，详见[评测规范](eval/README.md)和 [Final Freeze 归档](evidence/final-freeze/README.md)。
 
 本机图片 seed 使用固定账号 `shareo_test`，密码只从 `SHAREO_TEST_PASSWORD` 读取；数据库的 `shareo_app`、`shareo_ai` 密码同样只从环境变量读取，当前本机值保存在未跟踪的 `.env`，不要复制到仓库。seed 会先快照并清空指定 MinIO bucket，再上传 `resources/static/pictures` 中的 47 张图片；完成后 bucket 只保留这批图片及其缩略图/中图派生对象，旧对象快照留在 `.local/shareo/local-photo-seed/`。
 
-## 旧运行时
+## Docker Compose
 
-MySQL、Qdrant 和基于两者的旧 Compose 已退役。`make up` 使用 Homebrew 依赖，独立容器环境见 [OrbStack 隔离试跑](operations/runbook.md#orbstack-隔离试跑)。
+`make up` 使用 Homebrew 依赖。标准 Docker Compose 使用根目录 `compose.yaml` 和 `deploy/compose.orbstack.yaml` 引入的 PostgreSQL 17/pgvector、Redis、MinIO、Go 与 AI 服务。env 准备、启动、健康检查和停止步骤见 [Docker Compose 隔离试跑](operations/runbook.md#docker-compose-隔离试跑)。
 
 ## 常见问题
 
@@ -123,4 +134,4 @@ MySQL、Qdrant 和基于两者的旧 Compose 已退役。`make up` 使用 Homebr
 
 ## 项目边界
 
-ShareO 是本机优先的简历项目，不提供生产部署、高可用、压力测试、线上 SLA 或通用 Agent 能力。默认 Bot 使用 RAG；只有用户显式开启深度分析时才使用受限只读 Agent。项目范围和当前证据以[工程审查](REVIEW.md)为准。
+ShareO 是本地优先的项目，不提供生产级高可用、线上 SLA 或通用 Agent 能力。默认 Bot 使用 RAG；只有用户显式开启深度分析时才使用受限只读 Agent。部署与故障排查见[运行手册](operations/runbook.md)。

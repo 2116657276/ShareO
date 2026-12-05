@@ -11,7 +11,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gin-gonic/gin"
+	"github.com/go-chi/chi/v5"
+	"github.com/zhoujianlin/ShareO/internal/middleware"
 	"github.com/zhoujianlin/ShareO/internal/pkg/response"
 	"github.com/zhoujianlin/ShareO/internal/pkg/upload"
 	"github.com/zhoujianlin/ShareO/internal/repository"
@@ -38,28 +39,28 @@ func NewUploadHandler(postRepo *repository.PostRepo, artifactRepos ...uploadArti
 	return &UploadHandler{postRepo: repo, artifactRepo: artifactRepo}
 }
 
-func (h *UploadHandler) UploadImage(c *gin.Context) {
+func (h *UploadHandler) UploadImage(w http.ResponseWriter, r *http.Request) {
 	// Enforce max body size (50MB + overhead)
-	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, upload.MaxUploadSize()+10<<20)
+	r.Body = http.MaxBytesReader(w, r.Body, upload.MaxUploadSize()+10<<20)
 
-	file, header, err := c.Request.FormFile("file")
+	file, header, err := r.FormFile("file")
 	if err != nil {
 		if strings.Contains(err.Error(), "request body too large") {
-			response.BadRequest(c, "文件过大，最大支持50MB")
+			response.BadRequest(w, "文件过大，最大支持50MB")
 			return
 		}
-		response.BadRequest(c, "请选择文件")
+		response.BadRequest(w, "请选择文件")
 		return
 	}
 	defer file.Close()
 
 	// Check file size from header
 	if header.Size <= 0 {
-		response.BadRequest(c, "文件为空")
+		response.BadRequest(w, "文件为空")
 		return
 	}
 	if header.Size > upload.MaxUploadSize() {
-		response.BadRequest(c, "文件过大，最大支持50MB")
+		response.BadRequest(w, "文件过大，最大支持50MB")
 		return
 	}
 
@@ -67,7 +68,7 @@ func (h *UploadHandler) UploadImage(c *gin.Context) {
 	buf := make([]byte, 512)
 	n, err := file.Read(buf)
 	if err != nil && err != io.EOF {
-		response.BadRequest(c, "无法读取文件")
+		response.BadRequest(w, "无法读取文件")
 		return
 	}
 	detectedType := http.DetectContentType(buf[:n])
@@ -83,7 +84,7 @@ func (h *UploadHandler) UploadImage(c *gin.Context) {
 		"image/webp": true, "image/gif": true,
 	}
 	if !allowed[detectedType] {
-		response.BadRequest(c, "不支持的图片格式，仅支持 JPG/PNG/WebP/GIF")
+		response.BadRequest(w, "不支持的图片格式，仅支持 JPG/PNG/WebP/GIF")
 		return
 	}
 
@@ -93,81 +94,81 @@ func (h *UploadHandler) UploadImage(c *gin.Context) {
 	result, err := upload.ProcessAndUpload(reader, header.Size, detectedType, header.Filename)
 	if err != nil {
 		if errors.Is(err, upload.ErrInvalidImage) || errors.Is(err, upload.ErrImageTooLarge) {
-			response.BadRequest(c, "图片内容无效或尺寸过大")
+			response.BadRequest(w, "图片内容无效或尺寸过大")
 			return
 		}
-		response.InternalError(c, "图片上传失败，请稍后重试")
+		response.InternalError(w, "图片上传失败，请稍后重试")
 		return
 	}
 	objectKeys := upload.ObjectKeys(result)
-	if err := h.artifactRepo.Register(c.Request.Context(), c.GetInt64("user_id"), result.UploadID, objectKeys, time.Now().Add(24*time.Hour)); err != nil {
-		if removeErr := upload.RemoveObjects(c.Request.Context(), objectKeys); removeErr != nil {
-			slog.Warn("failed to remove unregistered upload objects", "user_id", c.GetInt64("user_id"), "err", removeErr)
+	userID := middleware.UserID(r)
+	if err := h.artifactRepo.Register(r.Context(), userID, result.UploadID, objectKeys, time.Now().Add(24*time.Hour)); err != nil {
+		if removeErr := upload.RemoveObjects(r.Context(), objectKeys); removeErr != nil {
+			slog.Warn("failed to remove unregistered upload objects", "user_id", userID, "err", removeErr)
 		}
-		slog.Warn("failed to register upload artifacts", "user_id", c.GetInt64("user_id"), "err", err)
-		response.InternalError(c, "图片上传暂时无法完成，请稍后重试")
+		slog.Warn("failed to register upload artifacts", "user_id", userID, "err", err)
+		response.InternalError(w, "图片上传暂时无法完成，请稍后重试")
 		return
 	}
 
-	response.Success(c, gin.H{
+	response.Success(w, map[string]any{
 		"url":  result.Medium, // default: medium for backward compatibility
 		"urls": result,
 	})
 }
 
-func (h *UploadHandler) ServeImage(c *gin.Context) {
-	objectName := strings.TrimPrefix(c.Param("objectName"), "/")
+func (h *UploadHandler) ServeImage(w http.ResponseWriter, r *http.Request) {
+	objectName := strings.TrimPrefix(chi.URLParam(r, "*"), "/")
 	if !validImageObjectName(objectName) {
-		c.Status(http.StatusNotFound)
+		w.WriteHeader(http.StatusNotFound)
 		return
 	}
-	visible, err := h.postRepo.IsApprovedImage(c.Request.Context(), objectName)
+	visible, err := h.postRepo.IsApprovedImage(r.Context(), objectName)
 	if err != nil {
 		slog.Warn("image visibility lookup failed", "object_name", objectName, "err", err)
-		c.Status(http.StatusServiceUnavailable)
+		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
 	if !visible {
-		c.Status(http.StatusNotFound)
+		w.WriteHeader(http.StatusNotFound)
 		return
 	}
 
 	// HEAD request: just return headers
-	if c.Request.Method == http.MethodHead {
+	if r.Method == http.MethodHead {
 		info, err := upload.StatImage(objectName)
 		if err != nil {
-			c.Status(http.StatusNotFound)
+			w.WriteHeader(http.StatusNotFound)
 			return
 		}
-		c.Header("Content-Type", info.ContentType)
-		c.Header("Content-Length", fmt.Sprintf("%d", info.Size))
-		c.Header("Cache-Control", "public, max-age=86400, immutable")
-		c.Status(http.StatusOK)
+		w.Header().Set("Content-Type", info.ContentType)
+		w.Header().Set("Content-Length", fmt.Sprintf("%d", info.Size))
+		w.Header().Set("Cache-Control", "public, max-age=86400, immutable")
+		w.WriteHeader(http.StatusOK)
 		return
 	}
 
 	obj, contentType, err := upload.GetImage(objectName)
 	if err != nil {
-		c.Status(http.StatusNotFound)
+		w.WriteHeader(http.StatusNotFound)
 		return
 	}
 	defer obj.Close()
 
-	c.Header("Content-Type", contentType)
-	c.Header("X-Content-Type-Options", "nosniff")
-	c.Header("Cache-Control", "public, max-age=86400, immutable")
-	c.Stream(func(w io.Writer) bool {
-		buf := make([]byte, 32*1024)
-		for {
-			n, err := obj.Read(buf)
-			if n > 0 {
-				w.Write(buf[:n])
-			}
-			if err != nil {
-				return false
-			}
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", "public, max-age=86400, immutable")
+	w.WriteHeader(http.StatusOK)
+	buf := make([]byte, 32*1024)
+	for {
+		n, readErr := obj.Read(buf)
+		if n > 0 {
+			_, _ = w.Write(buf[:n])
 		}
-	})
+		if readErr != nil {
+			return
+		}
+	}
 }
 
 func validImageObjectName(objectName string) bool {

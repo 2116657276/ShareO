@@ -13,7 +13,6 @@ database:
   dbname: shareo
   sslmode: disable
   timezone: Asia/Shanghai
-  max_idle_conns: 16
   max_open_conns: 32
   conn_max_lifetime: 300
 

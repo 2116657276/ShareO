@@ -89,6 +89,9 @@ func (s *PostService) Update(userID, postID int64, content string) (*model.Post,
 	post.Content = content
 	post.Status = model.StatusPending
 	if err := s.postRepo.Update(post); err != nil {
+		if errors.Is(err, repository.ErrNotFound) {
+			return nil, ErrPostNotFound
+		}
 		return nil, err
 	}
 	publishIndexAction("delete", postID)

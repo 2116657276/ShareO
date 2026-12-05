@@ -60,6 +60,10 @@ class WorkerRuntime:
         self.indexer = ImageIndexer(self.http, embedder, vector_store, text_indexer)
         self.bot_handler = BotTaskHandler(self.http, rag_pipeline, agent_runner=agent_runner)
         consumer_name = f"{socket.gethostname()}-{os.getpid()}"
+        bot_heartbeat_interval_ms = max(
+            100,
+            min(settings.bot_reclaim_interval_ms, settings.bot_min_idle_time_ms // 3),
+        )
         self.consumers = [
             consumer_factory(self.redis, STREAM_INDEX_POST, CONSUMER_GROUP, consumer_name),
             consumer_factory(
@@ -71,6 +75,8 @@ class WorkerRuntime:
                 reclaim_interval_ms=settings.bot_reclaim_interval_ms,
                 min_idle_time_ms=settings.bot_min_idle_time_ms,
                 dead_letter_handler=self.bot_handler.fallback,
+                batch_size=1,
+                ownership_heartbeat_ms=bot_heartbeat_interval_ms,
             ),
         ]
         self.handlers = {

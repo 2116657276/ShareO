@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gin-gonic/gin"
+	"github.com/go-chi/chi/v5"
 	"github.com/zhoujianlin/ShareO/internal/model"
 )
 
@@ -45,7 +45,6 @@ func (f *fakeImageSearchPosts) FindByIDs(_ []int64) ([]model.Post, error) {
 }
 
 func TestImageSearchDeduplicatesPostsAndHidesObjectKey(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 	ai := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"results":[{"image_id":11,"post_id":1,"object_key":"posts/medium/a.jpg","score":0.9},{"image_id":12,"post_id":1,"object_key":"posts/medium/b.jpg","score":0.8},{"image_id":21,"post_id":2,"object_key":"posts/medium/c.jpg","score":0.7}]}`))
@@ -58,8 +57,8 @@ func TestImageSearchDeduplicatesPostsAndHidesObjectKey(t *testing.T) {
 	}
 	h.aiBaseURL = ai.URL
 	h.client = ai.Client()
-	router := gin.New()
-	router.GET("/api/v1/search/images", h.Search)
+	router := chi.NewRouter()
+	router.Get("/api/v1/search/images", h.Search)
 	recorder := httptest.NewRecorder()
 	router.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/api/v1/search/images?q=山&limit=2", nil))
 
@@ -90,7 +89,6 @@ func TestImageSearchDeduplicatesPostsAndHidesObjectKey(t *testing.T) {
 }
 
 func TestImageSearchFiltersLowConfidenceResults(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 	ai := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"results":[{"image_id":11,"post_id":1,"object_key":"posts/medium/a.jpg","score":0.42},{"image_id":21,"post_id":2,"object_key":"posts/medium/b.jpg","score":0.38}]}`))
@@ -100,8 +98,8 @@ func TestImageSearchFiltersLowConfidenceResults(t *testing.T) {
 	h := NewImageSearchHandler(&fakeImageSearchPosts{posts: []model.Post{{ID: 1}, {ID: 2}}})
 	h.aiBaseURL = ai.URL
 	h.client = ai.Client()
-	router := gin.New()
-	router.GET("/api/v1/search/images", h.Search)
+	router := chi.NewRouter()
+	router.Get("/api/v1/search/images", h.Search)
 	recorder := httptest.NewRecorder()
 	router.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/api/v1/search/images?q=月球", nil))
 
@@ -132,8 +130,8 @@ func TestImageSearchMapsAITimeoutToServiceUnavailable(t *testing.T) {
 	h := NewImageSearchHandler(&fakeImageSearchPosts{})
 	h.aiBaseURL = ai.URL
 	h.client = &http.Client{Timeout: 5 * time.Millisecond}
-	router := gin.New()
-	router.GET("/api/v1/search/images", h.Search)
+	router := chi.NewRouter()
+	router.Get("/api/v1/search/images", h.Search)
 	recorder := httptest.NewRecorder()
 	router.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/api/v1/search/images?q=山", nil))
 	if recorder.Code != http.StatusServiceUnavailable {

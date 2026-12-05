@@ -1,9 +1,8 @@
 package response
 
 import (
+	"encoding/json"
 	"net/http"
-
-	"github.com/gin-gonic/gin"
 )
 
 type Response struct {
@@ -25,51 +24,62 @@ const (
 	ErrCodeConflict     = 1007
 )
 
-func Success(c *gin.Context, data interface{}) {
-	c.JSON(http.StatusOK, Response{
+// JSON writes the HTTP status and the JSON payload without extra framing.
+func JSON(w http.ResponseWriter, status int, value any) {
+	body, err := json.Marshal(value)
+	if err != nil {
+		panic(err)
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_, _ = w.Write(body)
+}
+
+func Success(w http.ResponseWriter, data interface{}) {
+	JSON(w, http.StatusOK, Response{
 		Code:    ErrCodeSuccess,
 		Message: "success",
 		Data:    data,
 	})
 }
 
-func SuccessWithMessage(c *gin.Context, message string, data interface{}) {
-	c.JSON(http.StatusOK, Response{
+func SuccessWithMessage(w http.ResponseWriter, message string, data interface{}) {
+	JSON(w, http.StatusOK, Response{
 		Code:    ErrCodeSuccess,
 		Message: message,
 		Data:    data,
 	})
 }
 
-func Error(c *gin.Context, httpStatus int, bizCode int, message string) {
-	c.JSON(httpStatus, Response{
+func Error(w http.ResponseWriter, httpStatus int, bizCode int, message string) {
+	JSON(w, httpStatus, Response{
 		Code:    bizCode,
 		Message: message,
 	})
 }
 
-func BadRequest(c *gin.Context, message string) {
-	Error(c, http.StatusBadRequest, ErrCodeBadRequest, message)
+func BadRequest(w http.ResponseWriter, message string) {
+	Error(w, http.StatusBadRequest, ErrCodeBadRequest, message)
 }
 
-func Unauthorized(c *gin.Context, message string) {
-	Error(c, http.StatusUnauthorized, ErrCodeUnauthorized, message)
+func Unauthorized(w http.ResponseWriter, message string) {
+	Error(w, http.StatusUnauthorized, ErrCodeUnauthorized, message)
 }
 
-func Forbidden(c *gin.Context, message string) {
-	Error(c, http.StatusForbidden, ErrCodeForbidden, message)
+func Forbidden(w http.ResponseWriter, message string) {
+	Error(w, http.StatusForbidden, ErrCodeForbidden, message)
 }
 
-func NotFound(c *gin.Context, message string) {
-	Error(c, http.StatusNotFound, ErrCodeNotFound, message)
+func NotFound(w http.ResponseWriter, message string) {
+	Error(w, http.StatusNotFound, ErrCodeNotFound, message)
 }
 
-func Conflict(c *gin.Context, message string) {
-	Error(c, http.StatusConflict, ErrCodeConflict, message)
+func Conflict(w http.ResponseWriter, message string) {
+	Error(w, http.StatusConflict, ErrCodeConflict, message)
 }
 
-func InternalError(c *gin.Context, message string) {
-	Error(c, http.StatusInternalServerError, ErrCodeInternal, message)
+func InternalError(w http.ResponseWriter, message string) {
+	Error(w, http.StatusInternalServerError, ErrCodeInternal, message)
 }
 
 // PageResponse for paginated API responses

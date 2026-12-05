@@ -16,7 +16,7 @@
 - 默认开发入口使用宿主机 PostgreSQL 17、Redis、MinIO、Go/Python 与 Homebrew pgvector。旧 MySQL/Qdrant Compose 目标已退役。Uvicorn 固定单 worker。
 - Go 写运行时业务数据到 PostgreSQL `public` schema，Python 写同一实例的 `ai` schema；初始化脚本只负责 schema 与固定 Bot 引导记录，AI 不持有 `public` 表或 MinIO 凭证。
 
-2026-11-23 增加独立 [OrbStack 试跑入口](../operations/runbook.md#orbstack-隔离试跑)。试跑沿用单进程、数据库角色和服务边界，用独立凭据、命名卷和合成数据验证启动、故障恢复与 ACL。原生 Make 入口仍使用宿主机服务。
+2026-11-23 增加独立 [Docker Compose 试跑入口](../operations/runbook.md#docker-compose-隔离试跑)。试跑沿用单进程、数据库角色和服务边界，用独立凭据、命名卷和合成数据验证启动、故障恢复与 ACL。原生 Make 入口仍使用宿主机服务。
 
 ## 理由
 

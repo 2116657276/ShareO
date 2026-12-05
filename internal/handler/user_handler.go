@@ -1,10 +1,11 @@
 package handler
 
 import (
+	"github.com/go-chi/chi/v5"
+	"github.com/zhoujianlin/ShareO/internal/middleware"
 	"net/http"
 	"strconv"
 
-	"github.com/gin-gonic/gin"
 	"github.com/zhoujianlin/ShareO/internal/service"
 )
 
@@ -16,19 +17,19 @@ func NewUserHandler() *UserHandler {
 	return &UserHandler{svc: service.NewUserService()}
 }
 
-func (h *UserHandler) ProfilePage(c *gin.Context) {
-	profileUserID, _ := strconv.ParseInt(c.Param("id"), 10, 64)
-	currentUserID := c.GetInt64("user_id")
+func (h *UserHandler) ProfilePage(w http.ResponseWriter, r *http.Request) {
+	profileUserID, _ := strconv.ParseInt(chi.URLParam(r, "id"), 10, 64)
+	currentUserID := middleware.UserID(r)
 
 	data, err := h.svc.GetProfile(profileUserID, currentUserID)
 	if err != nil || data == nil || data.User == nil {
-		c.HTML(http.StatusNotFound, "404.html", gin.H{"title": "用户不存在"})
+		renderHTML(w, r, http.StatusNotFound, "404.html", map[string]any{"title": "用户不存在"})
 		return
 	}
 
 	isOwnProfile := currentUserID == profileUserID
 
-	c.HTML(http.StatusOK, "user_profile.html", userData(c, gin.H{
+	renderHTML(w, r, http.StatusOK, "user_profile.html", userData(r, map[string]any{
 		"title":        data.User.Username + " - ShareO",
 		"ProfileUser":  data.User,
 		"Posts":        data.Posts,
@@ -43,8 +44,8 @@ func (h *UserHandler) ProfilePage(c *gin.Context) {
 
 // FollowingPage renders the authenticated following directory. It combines the
 // existing following list with the authenticated following-feed endpoint.
-func (h *UserHandler) FollowingPage(c *gin.Context) {
-	c.HTML(http.StatusOK, "following.html", userData(c, gin.H{
+func (h *UserHandler) FollowingPage(w http.ResponseWriter, r *http.Request) {
+	renderHTML(w, r, http.StatusOK, "following.html", userData(r, map[string]any{
 		"title": "关注 - ShareO",
 	}))
 }

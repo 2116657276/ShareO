@@ -1,6 +1,6 @@
 # ShareO OrbStack 隔离演示
 
-本文记录从干净提交启动隔离试跑、用合成数据验收，以及 3 分钟面试演示的固定步骤。运行时事实和交付边界以 [`docs/REVIEW.md`](../REVIEW.md) 为准；本文不宣称真实 LLM 质量、容量或 SLA。
+本文记录从干净提交启动隔离试跑、用合成数据验收，以及 3 分钟演示的固定步骤。部署与故障排查见[运行手册](runbook.md)，历史评测结果见 [Final Freeze 证据归档](../evidence/final-freeze/README.md)。本文不宣称真实 LLM 质量、容量或 SLA。
 
 ## 本次验收条件
 
@@ -57,16 +57,16 @@ docker run --rm \
 解析并启动。`fixture` profile 只在显式启用时加入本地固定响应服务：
 
 ```bash
-pilot() {
-  docker --context orbstack compose \
+shareo_compose() {
+  docker compose \
     --project-name shareo-orbstack-fresh-20261123 \
     --env-file .local/shareo/shareo-orbstack-fresh-20261123/.env \
-    -f deploy/compose.orbstack.yaml "$@"
+    -f compose.yaml "$@"
 }
 
-pilot config --quiet
-pilot --profile fixture up --detach --wait
-pilot ps --all
+shareo_compose config --quiet
+shareo_compose --profile fixture up --detach --wait
+shareo_compose ps --all
 curl --noproxy '*' --fail http://127.0.0.1:18092/healthz
 ```
 
@@ -90,7 +90,7 @@ uv run --frozen python ../scripts/orbstack_smoke.py baseline --demo
 
 ## 复验记录
 
-本节记录新隔离项目的实际复验结果。旧的 `shareo-orbstack-clean-20261123` 结果保留在 [工程审查](../REVIEW.md#2026-11-23-首轮优化与-orbstack-验证)，不与本轮结果混写。样本数量和时间条件随行记录，不把结果外推为并发、吞吐或真实模型质量。
+本节记录新隔离项目的实际复验结果。样本数量和时间条件随行记录，不把结果外推为并发、吞吐或真实模型质量。
 
 | 验收项 | 实际结果 |
 |---|---|
@@ -117,9 +117,9 @@ uv run --frozen python ../scripts/orbstack_smoke.py baseline --demo
 
 复验条件：2026-11-23，Apple Silicon、OrbStack `linux/arm64`；新项目 `shareo-orbstack-fresh-20261123`，端口 `127.0.0.1:18092`；Go/AI 镜像为 `shareo-orbstack-reliable-20261123-{app,ai}:baseline`（Go `ac9e3433d580`，AI `e68758310af0`）；模型缓存从 `shareo-orbstack-reliable-20261123-ai-model-cache` 只读复制，约 1.5 GiB、35 个文件；MinIO 复用 `shareo-orbstack-minio:latest`（`8745ee867819`），PostgreSQL/Redis 复用官方镜像。旧 `18080` 栈和 Homebrew 服务全程保持原状态。
 
-## 3 分钟面试演示
+## 3 分钟演示
 
-1. **30 秒，架构。** 浏览器只访问 Go；Go 是 PostgreSQL `public` schema 的唯一写者，Python 只写 `ai` schema/pgvector，并通过内部令牌读取 Go 的严格载荷。共识是“数据所有权清楚，异步链路可恢复”。
+1. **30 秒，架构。** 浏览器只访问 Go；Go 是 PostgreSQL `public` schema 的唯一写者，Python 只写 `ai` schema/pgvector，并通过内部令牌读取 Go 的严格载荷。说明数据所有权与异步恢复边界。
 2. **30 秒，发帖审核。** 上传合成 PNG 并发布，演示待审核帖子在公开详情、检索和图片代理中不可见；管理员审核后立即进入公开检索。强调这不是前端隐藏，而是服务端可见性条件。
 3. **45 秒，检索和引用。** 用中文正文搜到帖子，再用语义搜图命中同一张图；向 `shareo_bot` 提问，展示带帖子预览和图片的引用回复，点击引用核对来源。说明 Python 只产生候选，Go 再按 `approved AND is_deleted=0` 复核。
 4. **45 秒，故障恢复。** 暂时禁止 Redis `XADD`，发一条 Bot 消息，展示 PostgreSQL outbox 仍为 `pending` 且重试数增加；恢复后自动补发。再用同一 `source_message_id` 重复回调，说明返回同一回复、数据库只有一条业务行。随后可补一句错误内部令牌导致 pending、修正后 Worker 重领。
@@ -130,7 +130,7 @@ uv run --frozen python ../scripts/orbstack_smoke.py baseline --demo
 只停止本轮项目，保留卷和已停止容器，便于下次复验：
 
 ```bash
-pilot --profile fixture stop
+shareo_compose --profile fixture stop
 ```
 
 不要执行 `down -v`，也不要删除任何卷。旧 `shareo-orbstack` 项目和本机 Homebrew 服务不在本演示的清理范围内。

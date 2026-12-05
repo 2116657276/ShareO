@@ -5,25 +5,24 @@ import (
 	"errors"
 	"time"
 
-	"github.com/zhoujianlin/ShareO/internal/model"
-	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 var ErrUploadArtifactInvalid = errors.New("upload artifact invalid")
 
 type UploadArtifactRepo struct {
-	db *gorm.DB
+	db *pgxpool.Pool
 }
 
-func NewUploadArtifactRepo(db ...*gorm.DB) *UploadArtifactRepo {
-	if len(db) > 0 && db[0] != nil {
+func NewUploadArtifactRepo(db ...*pgxpool.Pool) *UploadArtifactRepo {
+	if len(db) > 0 {
 		return &UploadArtifactRepo{db: db[0]}
 	}
-	return &UploadArtifactRepo{db: DB}
+	return &UploadArtifactRepo{}
 }
 
-func (r *UploadArtifactRepo) database() *gorm.DB {
+func (r *UploadArtifactRepo) database() *pgxpool.Pool {
 	if r.db != nil {
 		return r.db
 	}
@@ -34,66 +33,57 @@ func (r *UploadArtifactRepo) Register(ctx context.Context, userID int64, batchID
 	if userID <= 0 || batchID == "" || len(objectKeys) == 0 || expiresAt.IsZero() {
 		return ErrUploadArtifactInvalid
 	}
-	rows := make([]model.UploadArtifact, 0, len(objectKeys))
-	seen := make(map[string]struct{}, len(objectKeys))
-	for _, objectKey := range objectKeys {
-		if objectKey == "" {
-			continue
+	keys := make([]string, 0, len(objectKeys))
+	for _, key := range uniqueStrings(objectKeys) {
+		if key != "" {
+			keys = append(keys, key)
 		}
-		if _, ok := seen[objectKey]; ok {
-			continue
-		}
-		seen[objectKey] = struct{}{}
-		rows = append(rows, model.UploadArtifact{UserID: userID, BatchID: batchID, ObjectKey: objectKey, ExpiresAt: expiresAt})
 	}
-	if len(rows) == 0 || r.database() == nil {
+	if len(keys) == 0 || r.database() == nil {
 		return ErrUploadArtifactInvalid
 	}
-	return r.database().WithContext(ctx).Create(&rows).Error
+	_, err := r.database().Exec(ctx, `
+        INSERT INTO upload_artifacts (user_id, batch_id, object_key, expires_at)
+        SELECT $1, $2::text::uuid, key, $4 FROM unnest($3::text[]) AS key`, userID, batchID, keys, expiresAt)
+	return err
 }
 
-// BindForPost validates submitted URLs belong to the caller and claims every
-// generated object in each upload batch in the same transaction as post rows.
-func (r *UploadArtifactRepo) BindForPost(ctx context.Context, tx *gorm.DB, userID, postID int64, objectKeys []string) error {
-	if userID <= 0 || postID <= 0 || len(objectKeys) == 0 || tx == nil {
+// Bind submitted and generated objects in the same transaction as the post.
+func bindArtifactsForPost(ctx context.Context, tx pgx.Tx, userID, postID int64, objectKeys []string) error {
+	if userID <= 0 || postID <= 0 || len(objectKeys) == 0 {
 		return ErrUploadArtifactInvalid
 	}
-	var submitted []model.UploadArtifact
-	query := tx.WithContext(ctx).Clauses(clause.Locking{Strength: "UPDATE"}).
-		Where("user_id = ? AND object_key IN ? AND post_id IS NULL AND expires_at > ?", userID, objectKeys, time.Now())
-	if err := query.Find(&submitted).Error; err != nil {
+	keys := uniqueStrings(objectKeys)
+	now := time.Now()
+	rows, err := tx.Query(ctx, `
+        SELECT batch_id::text FROM upload_artifacts
+        WHERE user_id = $1 AND object_key = ANY($2::text[]) AND post_id IS NULL AND expires_at > $3
+        ORDER BY id FOR UPDATE`, userID, keys, now)
+	if err != nil {
 		return err
 	}
-	if len(submitted) != len(uniqueStrings(objectKeys)) {
+	batches, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return err
+	}
+	if len(batches) != len(keys) {
 		return ErrUploadArtifactInvalid
 	}
-	batchIDs := make([]string, 0, len(submitted))
-	seenBatches := make(map[string]struct{}, len(submitted))
-	for _, row := range submitted {
-		if _, ok := seenBatches[row.BatchID]; ok {
-			continue
-		}
-		seenBatches[row.BatchID] = struct{}{}
-		batchIDs = append(batchIDs, row.BatchID)
-	}
-	now := time.Now()
-	result := tx.WithContext(ctx).Model(&model.UploadArtifact{}).
-		Where("user_id = ? AND batch_id IN ? AND post_id IS NULL AND expires_at > ?", userID, batchIDs, now).
-		Updates(map[string]interface{}{"post_id": postID, "bound_at": now})
-	return result.Error
+	_, err = tx.Exec(ctx, `
+        UPDATE upload_artifacts SET post_id = $1, bound_at = $4
+        WHERE user_id = $2 AND batch_id = ANY(($3::text[])::uuid[]) AND post_id IS NULL AND expires_at > $4`,
+		postID, userID, uniqueStrings(batches), now)
+	return err
 }
 
-func (r *UploadArtifactRepo) ReleaseForPost(ctx context.Context, tx *gorm.DB, postID int64) error {
-	if tx == nil || postID <= 0 {
-		return nil
-	}
-	now := time.Now()
-	return tx.WithContext(ctx).Model(&model.UploadArtifact{}).Where("post_id = ?", postID).
-		Updates(map[string]interface{}{"post_id": nil, "bound_at": nil, "expires_at": now}).Error
+func releaseArtifactsForPost(ctx context.Context, tx pgx.Tx, postID int64) error {
+	_, err := tx.Exec(ctx, `
+        UPDATE upload_artifacts SET post_id = NULL, bound_at = NULL, expires_at = $2 WHERE post_id = $1`,
+		postID, time.Now())
+	return err
 }
 
-// DeleteExpiredUnbound removes metadata first and returns object keys for
-// MinIO deletion after the transaction commits.
+// DeleteExpiredUnbound commits metadata removal before returning keys for MinIO cleanup.
 func (r *UploadArtifactRepo) DeleteExpiredUnbound(ctx context.Context, now time.Time, limit int) ([]string, error) {
 	db := r.database()
 	if db == nil {
@@ -102,41 +92,29 @@ func (r *UploadArtifactRepo) DeleteExpiredUnbound(ctx context.Context, now time.
 	if limit <= 0 || limit > 500 {
 		limit = 200
 	}
-	var rows []model.UploadArtifact
-	err := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if err := tx.Clauses(clause.Locking{Strength: "UPDATE", Options: "SKIP LOCKED"}).
-			Where("post_id IS NULL AND expires_at <= ?", now).
-			Order("id ASC").Limit(limit).Find(&rows).Error; err != nil {
-			return err
-		}
-		if len(rows) == 0 {
-			return nil
-		}
-		ids := make([]int64, 0, len(rows))
-		for _, row := range rows {
-			ids = append(ids, row.ID)
-		}
-		return tx.Where("id IN ?", ids).Delete(&model.UploadArtifact{}).Error
-	})
+	rows, err := db.Query(ctx, `
+        WITH expired AS (
+            SELECT id FROM upload_artifacts WHERE post_id IS NULL AND expires_at <= $1
+            ORDER BY id LIMIT $2 FOR UPDATE SKIP LOCKED
+        ), deleted AS (
+            DELETE FROM upload_artifacts AS artifact USING expired WHERE artifact.id = expired.id
+            RETURNING artifact.id, artifact.object_key
+        )
+        SELECT object_key FROM deleted ORDER BY id`, now, limit)
 	if err != nil {
 		return nil, err
 	}
-	keys := make([]string, 0, len(rows))
-	for _, row := range rows {
-		keys = append(keys, row.ObjectKey)
-	}
-	return keys, nil
+	return pgx.CollectRows(rows, pgx.RowTo[string])
 }
 
 func uniqueStrings(values []string) []string {
 	seen := make(map[string]struct{}, len(values))
 	result := make([]string, 0, len(values))
 	for _, value := range values {
-		if _, ok := seen[value]; ok {
-			continue
+		if _, ok := seen[value]; !ok {
+			seen[value] = struct{}{}
+			result = append(result, value)
 		}
-		seen[value] = struct{}{}
-		result = append(result, value)
 	}
 	return result
 }

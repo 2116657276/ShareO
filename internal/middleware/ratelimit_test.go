@@ -5,11 +5,7 @@ import (
 	"net/http/httptest"
 	"testing"
 	"time"
-
-	"github.com/gin-gonic/gin"
 )
-
-func init() { gin.SetMode(gin.TestMode) }
 
 func TestRateLimit_ConfigValidation(t *testing.T) {
 	// Verify that the RateLimit factory function accepts reasonable parameters
@@ -43,18 +39,23 @@ func TestRateLimit_DifferentConfigs(t *testing.T) {
 func TestRateLimit_FailOpen(t *testing.T) {
 	// When Redis is unavailable (RDB == nil), the middleware should
 	// fail-open and allow the request to pass through.
-	handler := RateLimit(10, 1*time.Minute)
+	called := false
+	next := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		called = true
+		w.WriteHeader(http.StatusNoContent)
+	})
+	handler := RateLimit(10, 1*time.Minute)(next)
 
 	w := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(w)
-	c.Request = httptest.NewRequest("GET", "/api/v1/test", nil)
-
-	// The handler should not panic and should call c.Next()
-	handler(c)
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/test", nil)
+	handler.ServeHTTP(w, req)
 
 	// Since Redis is not initialized in tests, the middleware should
 	// log the error and pass through (fail-open). The response should
 	// not be a 429.
+	if !called {
+		t.Error("expected fail-open middleware to call the next handler")
+	}
 	if w.Code == http.StatusTooManyRequests {
 		t.Error("expected fail-open (not 429) when Redis is unavailable")
 	}
@@ -68,32 +69,38 @@ func TestRateLimit_HandlerNonNil(t *testing.T) {
 
 	// Verify the handler can be invoked without panic
 	w := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(w)
-	c.Request = httptest.NewRequest("GET", "/api/v1/test", nil)
-
-	// Should not panic
-	handler(c)
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/test", nil)
+	handler(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})).ServeHTTP(w, req)
 }
 
 func TestRateLimitIdentityPrefersAuthenticatedUser(t *testing.T) {
-	w := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(w)
-	c.Request = httptest.NewRequest("GET", "/api/v1/test", nil)
-	c.Request.RemoteAddr = "192.0.2.10:1234"
-	c.Set("user_id", int64(42))
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/test", nil)
+	req.RemoteAddr = "192.0.2.10:1234"
+	req = withIdentity(req, 42, "testuser", "user")
 
-	if got := rateLimitIdentity(c); got != "user:42" {
+	if got := rateLimitIdentity(req); got != "user:42" {
 		t.Fatalf("rateLimitIdentity() = %q, want user:42", got)
 	}
 }
 
 func TestRateLimitIdentityUsesPeerIPForAnonymousRequest(t *testing.T) {
-	w := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(w)
-	c.Request = httptest.NewRequest("GET", "/api/v1/test", nil)
-	c.Request.RemoteAddr = "192.0.2.10:1234"
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/test", nil)
+	req.RemoteAddr = "192.0.2.10:1234"
 
-	if got := rateLimitIdentity(c); got != "ip:192.0.2.10" {
+	if got := rateLimitIdentity(req); got != "ip:192.0.2.10" {
 		t.Fatalf("rateLimitIdentity() = %q, want ip:192.0.2.10", got)
+	}
+}
+
+func TestClientIPUsesRemoteAddr(t *testing.T) {
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/test", nil)
+	req.RemoteAddr = "192.0.2.10:1234"
+	req.Header.Set("X-Forwarded-For", "203.0.113.5")
+	req.Header.Set("X-Real-IP", "203.0.113.6")
+
+	if got := ClientIP(req); got != "192.0.2.10" {
+		t.Fatalf("ClientIP() = %q, want direct peer 192.0.2.10", got)
 	}
 }

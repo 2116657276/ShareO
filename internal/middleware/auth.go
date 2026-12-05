@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/gin-gonic/gin"
 	"github.com/redis/go-redis/v9"
 	"github.com/zhoujianlin/ShareO/internal/pkg/jwt"
 	"github.com/zhoujianlin/ShareO/internal/pkg/response"
@@ -24,6 +23,40 @@ var (
 
 var loginTokenLookup func(context.Context, int64) (string, error) = repository.GetLoginToken
 var sessionVersionLookup func(context.Context, int64) (int64, error) = repository.NewUserRepo().GetSessionVersion
+
+type requestIdentity struct {
+	userID   int64
+	username string
+	role     string
+}
+
+type requestIdentityKey struct{}
+
+func withIdentity(r *http.Request, userID int64, username, role string) *http.Request {
+	identity := requestIdentity{
+		userID:   userID,
+		username: username,
+		role:     role,
+	}
+	return r.WithContext(context.WithValue(r.Context(), requestIdentityKey{}, identity))
+}
+
+func identityFromRequest(r *http.Request) requestIdentity {
+	identity, _ := r.Context().Value(requestIdentityKey{}).(requestIdentity)
+	return identity
+}
+
+func UserID(r *http.Request) int64 {
+	return identityFromRequest(r).userID
+}
+
+func Username(r *http.Request) string {
+	return identityFromRequest(r).username
+}
+
+func Role(r *http.Request) string {
+	return identityFromRequest(r).role
+}
 
 // AuthenticateRequest performs the same JWT and Redis-backed session checks
 // for HTTP handlers and WebSocket handshakes.
@@ -72,95 +105,90 @@ func AuthenticateRequest(r *http.Request, refresh bool) (*jwt.Claims, string, er
 }
 
 // isWebRequest returns true if the request is a browser page visit (not an API call).
-func isWebRequest(c *gin.Context) bool {
-	return !strings.HasPrefix(c.Request.URL.Path, "/api/")
+func isWebRequest(r *http.Request) bool {
+	return !strings.HasPrefix(r.URL.Path, "/api/")
 }
 
-func AuthRequired() gin.HandlerFunc {
-	return func(c *gin.Context) {
-		claims, _, err := AuthenticateRequest(c.Request, true)
-		if err != nil {
-			if errors.Is(err, ErrSessionUnavailable) {
-				if isWebRequest(c) {
-					c.String(http.StatusServiceUnavailable, "登录服务暂时不可用，请稍后重试")
-				} else {
-					response.Error(c, http.StatusServiceUnavailable, response.ErrCodeInternal, "登录服务暂时不可用，请稍后重试")
+func AuthRequired() func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			claims, _, err := AuthenticateRequest(r, true)
+			if err != nil {
+				if errors.Is(err, ErrSessionUnavailable) {
+					if isWebRequest(r) {
+						w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+						w.WriteHeader(http.StatusServiceUnavailable)
+						_, _ = w.Write([]byte("登录服务暂时不可用，请稍后重试"))
+					} else {
+						response.Error(w, http.StatusServiceUnavailable, response.ErrCodeInternal, "登录服务暂时不可用，请稍后重试")
+					}
+					return
 				}
-				c.Abort()
+				if isWebRequest(r) {
+					http.SetCookie(w, &http.Cookie{
+						Name: "token", Value: "", Path: "/", MaxAge: -1, HttpOnly: true,
+					})
+					http.Redirect(w, r, "/login", http.StatusFound)
+				} else {
+					message := "token无效或已过期"
+					if errors.Is(err, ErrMissingToken) {
+						message = "请先登录"
+					} else if errors.Is(err, ErrReplacedToken) {
+						message = "账号已在其他设备登录，请重新登录"
+					} else if errors.Is(err, ErrExpiredSession) {
+						message = "登录已过期，请重新登录"
+					}
+					response.Unauthorized(w, message)
+				}
 				return
 			}
-			if isWebRequest(c) {
-				http.SetCookie(c.Writer, &http.Cookie{
-					Name: "token", Value: "", Path: "/", MaxAge: -1, HttpOnly: true,
-				})
-				c.Redirect(http.StatusFound, "/login")
-			} else {
-				message := "token无效或已过期"
-				if errors.Is(err, ErrMissingToken) {
-					message = "请先登录"
-				} else if errors.Is(err, ErrReplacedToken) {
-					message = "账号已在其他设备登录，请重新登录"
-				} else if errors.Is(err, ErrExpiredSession) {
-					message = "登录已过期，请重新登录"
-				}
-				response.Unauthorized(c, message)
-			}
-			c.Abort()
-			return
-		}
 
-		c.Set("user_id", claims.UserID)
-		c.Set("username", claims.Username)
-		c.Set("role", claims.Role)
-
-		c.Next()
+			next.ServeHTTP(w, withIdentity(r, claims.UserID, claims.Username, claims.Role))
+		})
 	}
 }
 
-func AdminRequired() gin.HandlerFunc {
-	return func(c *gin.Context) {
-		role, exists := c.Get("role")
-		if !exists || role.(string) != "admin" {
-			if isWebRequest(c) {
-				c.Redirect(http.StatusFound, "/")
-			} else {
-				response.Forbidden(c, "需要管理员权限")
+func AdminRequired() func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if Role(r) != "admin" {
+				if isWebRequest(r) {
+					http.Redirect(w, r, "/", http.StatusFound)
+				} else {
+					response.Forbidden(w, "需要管理员权限")
+				}
+				return
 			}
-			c.Abort()
-			return
-		}
-		c.Next()
+			next.ServeHTTP(w, r)
+		})
 	}
 }
 
 // OptionalAuth tries to authenticate the request via AuthenticateRequest but falls back to anonymous on failure
-func OptionalAuth() gin.HandlerFunc {
-	return func(c *gin.Context) {
-		claims, _, err := AuthenticateRequest(c.Request, false)
-		if err != nil {
-			c.Set("user_id", int64(0))
-			c.Set("username", "")
-			c.Set("role", "")
-			c.Next()
-			return
-		}
+func OptionalAuth() func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			claims, _, err := AuthenticateRequest(r, false)
+			if err != nil {
+				next.ServeHTTP(w, withIdentity(r, 0, "", ""))
+				return
+			}
 
-		c.Set("user_id", claims.UserID)
-		c.Set("username", claims.Username)
-		c.Set("role", claims.Role)
-		c.Next()
+			next.ServeHTTP(w, withIdentity(r, claims.UserID, claims.Username, claims.Role))
+		})
 	}
 }
 
 // RedirectIfAuth redirects to home if already logged in (for login/register pages)
-func RedirectIfAuth() gin.HandlerFunc {
-	return func(c *gin.Context) {
-		claims, _, err := AuthenticateRequest(c.Request, false)
-		if err == nil && claims.UserID > 0 {
-			c.Redirect(http.StatusFound, "/")
-			c.Abort()
-			return
-		}
-		c.Next()
+func RedirectIfAuth() func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			claims, _, err := AuthenticateRequest(r, false)
+			if err == nil && claims.UserID > 0 {
+				http.Redirect(w, r, "/", http.StatusFound)
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
 	}
 }

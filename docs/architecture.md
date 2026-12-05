@@ -1,6 +1,6 @@
 # ShareO 架构
 
-> 运行入口更新于 2026-11-23。当前状态见 [`TASK.md`](../TASK.md)，验收与评测证据见 [工程审查](REVIEW.md)。
+> 运行入口更新于 2026-11-23。部署与故障排查见 [运行手册](operations/runbook.md)，评测证据见 [Final Freeze 证据归档](evidence/final-freeze/README.md)。
 
 ## 服务拓扑
 
@@ -19,7 +19,7 @@
                         └────────────────► 配置的 OpenAI-compatible LLM Provider
 ```
 
-默认开发入口使用 Homebrew PostgreSQL 17、Redis、MinIO 和宿主机 Python。[OrbStack 隔离试跑](operations/runbook.md#orbstack-隔离试跑) 在内部网络复用相同的服务拓扑，只向宿主机发布 Go 端口。两种入口均使用单 Uvicorn worker，consumer 在 FastAPI lifespan 内启动，并与 API 共享 pgvector 连接池和模型。
+默认开发入口使用 Homebrew PostgreSQL 17、Redis、MinIO 和宿主机 Python。[Docker Compose 隔离试跑](operations/runbook.md#docker-compose-隔离试跑) 在内部网络复用相同的服务拓扑，只向宿主机发布 Go 端口。两种入口均使用单 Uvicorn worker，consumer 在 FastAPI lifespan 内启动，并与 API 共享 pgvector 连接池和模型。
 
 ## 数据与服务所有权
 
@@ -78,7 +78,7 @@ PostgreSQL 是业务真相；初始化脚本只建立 schema 并写入固定 Bot
 
 Liveness 不代表模型或业务能力可用；自动化和运维不得用 `/healthz` 替代 capability readiness。
 
-当前实现的就绪边界需要特别注意：`/readyz/rag` 只观察 `shareo:stream:index_post`，`/readyz/agent` 目前不观察 `shareo:stream:index_post` 或 `shareo:stream:bot_tasks`。因此 readiness 返回 200 不能证明 Bot 任务 consumer 正常；该误报由 `TASK.md` 的 `AI-01` 跟踪，修复后应同步更新本表和运行手册。
+当前实现的就绪边界需要特别注意：`/readyz/rag` 只观察 `shareo:stream:index_post`，`/readyz/agent` 目前不观察 `shareo:stream:index_post` 或 `shareo:stream:bot_tasks`。因此 readiness 返回 200 不能证明 Bot 任务 consumer 正常。
 
 ## 降级矩阵
 
@@ -91,7 +91,7 @@ Liveness 不代表模型或业务能力可用；自动化和运维不得用 `/he
 | Redis 停止 | 匿名公开读在 PostgreSQL 正常时可用；缓存和限流受影响 | 受保护 REST/WS 会话校验 fail-closed；REST 通常返回 503，WS 握手当前按 401 处理；不能据此声称消息落库可用 | 已有索引可查，新事件发布延迟 | outbox 发布和消费延迟 |
 | LLM Provider 不可用 | 正常 | 正常 | 正常 | 重试后固定兜底 |
 
-当前本机运行保留了依赖边界和 readiness 语义；完整证据边界见 [工程审查](REVIEW.md)。运行时只支持宿主机服务，旧容器配置仅作为历史参考保留，不再由 Make 目标启动。
+当前运行保留这些依赖边界和 readiness 语义。根目录 Compose 使用 PostgreSQL 17/pgvector 栈；本机原生入口仍由 Make 目标提供。
 
 ### 当前代码约定与已有恢复证据
 

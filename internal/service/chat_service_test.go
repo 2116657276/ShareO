@@ -10,7 +10,6 @@ import (
 
 	"github.com/zhoujianlin/ShareO/internal/model"
 	"github.com/zhoujianlin/ShareO/internal/repository"
-	"gorm.io/gorm"
 )
 
 type fakeChatRepo struct {
@@ -69,7 +68,7 @@ func (f *fakeChatRepo) EnsureDM(_ context.Context, a, _ int64) (*model.Conversat
 }
 func (f *fakeChatRepo) GetConversation(context.Context, int64) (*model.Conversation, error) {
 	if f.conversation == nil {
-		return nil, gorm.ErrRecordNotFound
+		return nil, repository.ErrNotFound
 	}
 	return f.conversation, nil
 }
@@ -361,7 +360,7 @@ func TestListConversationsUsesBatchPreviewsWhenRepositorySupportsIt(t *testing.T
 }
 
 func TestMarkReadMapsForeignMessageToNotFound(t *testing.T) {
-	repo := &fakeChatRepo{conversation: &model.Conversation{ID: 5}, isMember: true, markReadErr: gorm.ErrRecordNotFound}
+	repo := &fakeChatRepo{conversation: &model.Conversation{ID: 5}, isMember: true, markReadErr: repository.ErrNotFound}
 	svc, _ := newChatServiceForTest(repo)
 	if err := svc.MarkRead(context.Background(), 5, 2, 100); !errors.Is(err, ErrChatNotFound) {
 		t.Fatalf("mark read error = %v", err)

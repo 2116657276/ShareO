@@ -1,11 +1,11 @@
 package handler
 
 import (
+	"github.com/go-chi/chi/v5"
 	"net/http"
 	"strconv"
 	"strings"
 
-	"github.com/gin-gonic/gin"
 	"github.com/zhoujianlin/ShareO/internal/model"
 	"github.com/zhoujianlin/ShareO/internal/pkg/response"
 	"github.com/zhoujianlin/ShareO/internal/repository"
@@ -32,124 +32,124 @@ func NewInternalHandler(postRepo *repository.PostRepo, chatServices ...*service.
 }
 
 // HealthCheck returns service health for internal monitoring by ai-service.
-func (h *InternalHandler) HealthCheck(c *gin.Context) {
-	response.Success(c, gin.H{"service": "shareo", "status": "ok"})
+func (h *InternalHandler) HealthCheck(w http.ResponseWriter, r *http.Request) {
+	response.Success(w, map[string]any{"service": "shareo", "status": "ok"})
 }
 
-func (h *InternalHandler) IndexPayload(c *gin.Context) {
-	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
+func (h *InternalHandler) IndexPayload(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(chi.URLParam(r, "id"), 10, 64)
 	if err != nil || id <= 0 {
-		response.BadRequest(c, "无效的帖子 ID")
+		response.BadRequest(w, "无效的帖子 ID")
 		return
 	}
 	payload, err := h.postRepo.GetIndexPayload(id)
 	if err != nil {
-		response.InternalError(c, "索引数据暂不可用")
+		response.InternalError(w, "索引数据暂不可用")
 		return
 	}
 	if payload == nil {
-		c.Status(http.StatusNotFound)
+		w.WriteHeader(http.StatusNotFound)
 		return
 	}
-	response.Success(c, payload)
+	response.Success(w, payload)
 }
 
-func (h *InternalHandler) ListIndexPayloads(c *gin.Context) {
-	afterID, err := strconv.ParseInt(c.DefaultQuery("after_id", "0"), 10, 64)
+func (h *InternalHandler) ListIndexPayloads(w http.ResponseWriter, r *http.Request) {
+	afterID, err := strconv.ParseInt(queryDefault(r, "after_id", "0"), 10, 64)
 	if err != nil || afterID < 0 {
-		response.BadRequest(c, "after_id 必须是非负整数")
+		response.BadRequest(w, "after_id 必须是非负整数")
 		return
 	}
-	limit, err := strconv.Atoi(c.DefaultQuery("limit", "100"))
+	limit, err := strconv.Atoi(queryDefault(r, "limit", "100"))
 	if err != nil || limit < 1 || limit > 200 {
-		response.BadRequest(c, "limit 必须为 1-200")
+		response.BadRequest(w, "limit 必须为 1-200")
 		return
 	}
 	payloads, err := h.postRepo.ListIndexPayloads(afterID, limit)
 	if err != nil {
-		response.InternalError(c, "索引清单暂不可用")
+		response.InternalError(w, "索引清单暂不可用")
 		return
 	}
 	nextAfterID := afterID
 	if len(payloads) > 0 {
 		nextAfterID = payloads[len(payloads)-1].PostID
 	}
-	response.Success(c, gin.H{"items": payloads, "next_after_id": nextAfterID})
+	response.Success(w, map[string]any{"items": payloads, "next_after_id": nextAfterID})
 }
 
-func (h *InternalHandler) SearchAgentPosts(c *gin.Context) {
-	query := strings.TrimSpace(c.Query("q"))
+func (h *InternalHandler) SearchAgentPosts(w http.ResponseWriter, r *http.Request) {
+	query := strings.TrimSpace(r.URL.Query().Get("q"))
 	if query == "" || len([]rune(query)) > 200 {
-		response.BadRequest(c, "搜索关键词必须为 1-200 个字符")
+		response.BadRequest(w, "搜索关键词必须为 1-200 个字符")
 		return
 	}
-	limit, err := strconv.Atoi(c.DefaultQuery("limit", "10"))
+	limit, err := strconv.Atoi(queryDefault(r, "limit", "10"))
 	if err != nil || limit < 1 || limit > 10 {
-		response.BadRequest(c, "limit 必须为 1-10")
+		response.BadRequest(w, "limit 必须为 1-10")
 		return
 	}
 	items, err := h.postRepo.SearchApprovedPosts(query, limit)
 	if err != nil {
-		response.InternalError(c, "Agent 搜索暂不可用")
+		response.InternalError(w, "Agent 搜索暂不可用")
 		return
 	}
-	response.Success(c, gin.H{"items": items})
+	response.Success(w, map[string]any{"items": items})
 }
 
-func (h *InternalHandler) ReadAgentPosts(c *gin.Context) {
+func (h *InternalHandler) ReadAgentPosts(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		PostIDs []int64 `json:"post_ids" binding:"required"`
 	}
-	if err := c.ShouldBindJSON(&req); err != nil || len(req.PostIDs) == 0 || len(req.PostIDs) > 10 {
-		response.BadRequest(c, "post_ids 必须包含 1-10 个帖子 ID")
+	if err := bindJSON(r, &req); err != nil || len(req.PostIDs) == 0 || len(req.PostIDs) > 10 {
+		response.BadRequest(w, "post_ids 必须包含 1-10 个帖子 ID")
 		return
 	}
 	seen := make(map[int64]struct{}, len(req.PostIDs))
 	for _, id := range req.PostIDs {
 		if id <= 0 {
-			response.BadRequest(c, "post_ids 必须为正整数")
+			response.BadRequest(w, "post_ids 必须为正整数")
 			return
 		}
 		if _, ok := seen[id]; ok {
-			response.BadRequest(c, "post_ids 不得重复")
+			response.BadRequest(w, "post_ids 不得重复")
 			return
 		}
 		seen[id] = struct{}{}
 	}
 	items, err := h.postRepo.ReadApprovedPosts(req.PostIDs)
 	if err != nil {
-		response.InternalError(c, "Agent 帖子读取暂不可用")
+		response.InternalError(w, "Agent 帖子读取暂不可用")
 		return
 	}
-	response.Success(c, gin.H{"items": items})
+	response.Success(w, map[string]any{"items": items})
 }
 
-func (h *InternalHandler) BotTask(c *gin.Context) {
+func (h *InternalHandler) BotTask(w http.ResponseWriter, r *http.Request) {
 	if h.chatSvc == nil {
-		response.InternalError(c, "Bot 服务未配置")
+		response.InternalError(w, "Bot 服务未配置")
 		return
 	}
-	messageID, err := strconv.ParseInt(c.Param("message_id"), 10, 64)
+	messageID, err := strconv.ParseInt(chi.URLParam(r, "message_id"), 10, 64)
 	if err != nil || messageID <= 0 {
-		response.BadRequest(c, "消息 ID 无效")
+		response.BadRequest(w, "消息 ID 无效")
 		return
 	}
 	var task *service.BotTask
-	if c.GetHeader(agentEvalIsolatedHeader) == "1" {
-		task, err = h.chatSvc.GetBotTaskWithoutHistory(c.Request.Context(), messageID)
+	if r.Header.Get(agentEvalIsolatedHeader) == "1" {
+		task, err = h.chatSvc.GetBotTaskWithoutHistory(r.Context(), messageID)
 	} else {
-		task, err = h.chatSvc.GetBotTask(c.Request.Context(), messageID)
+		task, err = h.chatSvc.GetBotTask(r.Context(), messageID)
 	}
 	if err != nil {
-		handleChatError(c, err)
+		handleChatError(w, err)
 		return
 	}
-	response.Success(c, task)
+	response.Success(w, task)
 }
 
-func (h *InternalHandler) BotReply(c *gin.Context) {
+func (h *InternalHandler) BotReply(w http.ResponseWriter, r *http.Request) {
 	if h.chatSvc == nil {
-		response.InternalError(c, "Bot 服务未配置")
+		response.InternalError(w, "Bot 服务未配置")
 		return
 	}
 	var req struct {
@@ -160,17 +160,17 @@ func (h *InternalHandler) BotReply(c *gin.Context) {
 		Mode            model.AIMode        `json:"ai_mode"`
 		AgentTrace      *model.AgentTrace   `json:"agent_trace"`
 	}
-	if err := c.ShouldBindJSON(&req); err != nil {
-		response.BadRequest(c, "Bot 回复格式无效")
+	if err := bindJSON(r, &req); err != nil {
+		response.BadRequest(w, "Bot 回复格式无效")
 		return
 	}
 	message, err := h.chatSvc.ReplyAsBot(
-		c.Request.Context(), req.SourceMessageID, req.ConversationID, req.Content, req.Citations,
+		r.Context(), req.SourceMessageID, req.ConversationID, req.Content, req.Citations,
 		model.BotReplyMeta{Mode: req.Mode, Trace: req.AgentTrace},
 	)
 	if err != nil {
-		handleChatError(c, err)
+		handleChatError(w, err)
 		return
 	}
-	response.Success(c, message)
+	response.Success(w, message)
 }

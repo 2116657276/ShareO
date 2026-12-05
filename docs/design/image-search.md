@@ -1,6 +1,6 @@
 # 中文语义搜图设计
 
-> 能力边界：后端索引、公开 API、可见性过滤和本机工程测试已实现；页面层复用本接口，当前证据见 [`docs/REVIEW.md`](../REVIEW.md)
+> 能力边界：后端索引、公开 API、可见性过滤和本机工程测试已实现；页面层复用本接口，历史评测见 [Final Freeze](../evidence/final-freeze/README.md)。
 
 ## 边界
 

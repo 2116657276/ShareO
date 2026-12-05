@@ -7,7 +7,6 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/gin-gonic/gin"
 	"github.com/zhoujianlin/ShareO/internal/pkg/jwt"
 )
 
@@ -57,13 +56,13 @@ func TestAuthRequired_SessionStoreUnavailableReturns503(t *testing.T) {
 	}
 	t.Cleanup(func() { loginTokenLookup = previous })
 
-	r := gin.New()
-	r.Use(AuthRequired())
-	r.GET("/api/v1/auth/me", func(c *gin.Context) { c.Status(http.StatusNoContent) })
+	handler := AuthRequired()(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
 	recorder := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/auth/me", nil)
 	req.Header.Set("Authorization", "Bearer "+token)
-	r.ServeHTTP(recorder, req)
+	handler.ServeHTTP(recorder, req)
 
 	if recorder.Code != http.StatusServiceUnavailable {
 		t.Fatalf("status = %d, want %d", recorder.Code, http.StatusServiceUnavailable)

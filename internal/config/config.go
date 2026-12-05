@@ -49,9 +49,6 @@ func (d DatabaseConfig) DSN() string {
 	if timezone == "" {
 		timezone = "Asia/Shanghai"
 	}
-	// gorm.io/driver/postgres inspects the raw TimeZone query value before
-	// pgx parses the URL. Keep the IANA slash unescaped so its timezone
-	// registration receives "Asia/Shanghai", not "Asia%2FShanghai".
 	encodedTimezone := strings.ReplaceAll(url.QueryEscape(timezone), "%2F", "/")
 	query := "TimeZone=" + encodedTimezone + "&sslmode=" + url.QueryEscape(sslMode)
 	dsn := url.URL{

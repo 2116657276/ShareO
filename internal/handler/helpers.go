@@ -3,36 +3,25 @@ package handler
 import (
 	"strconv"
 
-	"github.com/gin-gonic/gin"
+	"github.com/go-chi/chi/v5"
+	"github.com/zhoujianlin/ShareO/internal/middleware"
 	"github.com/zhoujianlin/ShareO/internal/pkg/response"
 	"github.com/zhoujianlin/ShareO/internal/repository"
+	"net/http"
 )
 
-// userData adds user context from gin.Context into the template data map.
-// Avatar is fetched once per request and cached in the gin context.
-func userData(c *gin.Context, data gin.H) gin.H {
+// userData adds the authenticated viewer to the page data.
+func userData(r *http.Request, data map[string]any) map[string]any {
 	if data == nil {
-		data = gin.H{}
+		data = make(map[string]any)
 	}
-	userID := c.GetInt64("user_id")
-	if userID > 0 {
+	if userID := middleware.UserID(r); userID > 0 {
 		data["user_id"] = userID
-		data["username"] = c.GetString("username")
-		data["role"] = c.GetString("role")
-
-		// Cache avatar in context to avoid repeated DB queries within the same request
-		avatarKey := "ctx_avatar_url"
-		if avatar, exists := c.Get(avatarKey); exists {
-			data["user_avatar"] = avatar.(string)
-		} else {
-			userRepo := repository.NewUserRepo()
-			if user, err := userRepo.FindByID(userID); err == nil && user != nil {
-				data["user_avatar"] = user.AvatarURL
-				c.Set(avatarKey, user.AvatarURL)
-			} else {
-				data["user_avatar"] = ""
-				c.Set(avatarKey, "")
-			}
+		data["username"] = middleware.Username(r)
+		data["role"] = middleware.Role(r)
+		data["user_avatar"] = ""
+		if user, err := repository.NewUserRepo().FindByID(userID); err == nil && user != nil {
+			data["user_avatar"] = user.AvatarURL
 		}
 	}
 	return data
@@ -41,8 +30,8 @@ func userData(c *gin.Context, data gin.H) gin.H {
 // --- Shared pagination helpers ---
 
 // getPage reads the "page" query param, defaults to 1.
-func getPage(c *gin.Context) int {
-	page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
+func getPage(r *http.Request) int {
+	page, _ := strconv.Atoi(queryDefault(r, "page", "1"))
 	if page <= 0 {
 		page = 1
 	}
@@ -50,9 +39,9 @@ func getPage(c *gin.Context) int {
 }
 
 // getPageSizePair reads "page" and "page_size" query params.
-func getPageSizePair(c *gin.Context, defaultSize int) (page, pageSize int) {
-	page = getPage(c)
-	pageSize, _ = strconv.Atoi(c.DefaultQuery("page_size", strconv.Itoa(defaultSize)))
+func getPageSizePair(r *http.Request, defaultSize int) (page, pageSize int) {
+	page = getPage(r)
+	pageSize, _ = strconv.Atoi(queryDefault(r, "page_size", strconv.Itoa(defaultSize)))
 	if pageSize <= 0 || pageSize > 200 {
 		pageSize = defaultSize
 	}
@@ -68,8 +57,8 @@ func calcPages(total int64, pageSize int) int {
 }
 
 // respondPage writes a paginated success response.
-func respondPage(c *gin.Context, page, pageSize int, list interface{}, total int64) {
-	response.Success(c, response.PageResponse{
+func respondPage(w http.ResponseWriter, page, pageSize int, list interface{}, total int64) {
+	response.Success(w, response.PageResponse{
 		List:       list,
 		Total:      total,
 		Page:       page,
@@ -78,7 +67,7 @@ func respondPage(c *gin.Context, page, pageSize int, list interface{}, total int
 	})
 }
 
-func getInt64Param(c *gin.Context, key string) int64 {
-	v, _ := strconv.ParseInt(c.Param(key), 10, 64)
+func getInt64Param(r *http.Request, key string) int64 {
+	v, _ := strconv.ParseInt(chi.URLParam(r, key), 10, 64)
 	return v
 }
