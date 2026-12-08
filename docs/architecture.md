@@ -1,6 +1,6 @@
 # ShareO 架构
 
-> 运行入口更新于 2026-11-23。部署与故障排查见 [运行手册](operations/runbook.md)，评测证据见 [Final Freeze 证据归档](evidence/final-freeze/README.md)。
+> 运行入口更新于 2026-11-23。部署与故障排查见 [运行手册](operations/runbook.md)，评测证据见 [Final Freeze 证据归档](evidence/final-freeze/README.md)，低内存分支的深度性能与资源优化路线见 [ADR-010](adr/ADR-010-low-memory-performance-architecture.md) 与 [低内存与性能深度优化设计](design/low-memory-optimization.md)。
 
 ## 服务拓扑
 
@@ -8,7 +8,7 @@
 浏览器
   │ HTTP / WebSocket
   ▼
-  Go 模块化单体 ───────► PostgreSQL 17（16 张业务表，业务真相）
+  Go 模块化单体 ───────► PostgreSQL 17（18 张业务表，业务真相）
   ├─────────────────► Redis（缓存、当前会话校验、在线状态、2 个 Streams）
   ├─────────────────► MinIO（图片对象）
   └─内部 HTTP/token─► Python FastAPI 单进程
@@ -35,13 +35,13 @@
 
 PostgreSQL 是业务真相；初始化脚本只建立 schema 并写入固定 Bot 引导记录，运行时业务写入由 Go 独占。`ai` schema 中的 pgvector 表是可重建派生数据，Redis Stream 不承担长期业务事实。
 
-## 16 张表数据域
+## 18 张表数据域
 
 - 社区：`users`、`posts`、`post_images`、`comments`、`likes`、`favorites`、`follows`、`notifications`、`system_logs`。
 - 评论：`comment_likes`。
 - 私聊：`conversations`、`conversation_members`、`messages`。
 - Bot：`bot_replies`、`bot_task_outbox`。
-- 上传生命周期：`upload_artifacts`（owner、批次、过期和帖子绑定）。
+- 上传生命周期与存储配额：`upload_artifacts`（owner、批次、过期和帖子绑定）、`upload_cleanup_tasks`（过期或未登记对象的持久退避清理队列）、`r2_usage`（R2 累计配额计数）。
 
 详细约束见 [数据模型参考](reference/data-model.md)。
 
