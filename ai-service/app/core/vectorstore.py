@@ -16,8 +16,11 @@ VECTOR_SIZE = 512
 
 class ImageVectorStore:
     def __init__(
-        self, database: PostgresVectorDatabase, collection_name: str = COLLECTION_NAME,
-        *, model_revision: str | None = None,
+        self,
+        database: PostgresVectorDatabase,
+        collection_name: str = COLLECTION_NAME,
+        *,
+        model_revision: str | None = None,
     ):
         self.database = database
         self.collection_name = collection_name

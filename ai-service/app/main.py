@@ -30,7 +30,8 @@ UNSAFE_INTERNAL_TOKENS = frozenset({"shareo-local-internal", "replace-with-a-ran
 embedder = ImageEmbedder()
 vector_database = PostgresVectorDatabase(settings.database_url)
 vector_store = ImageVectorStore(
-    vector_database, settings.image_collection,
+    vector_database,
+    settings.image_collection,
     model_revision=embedder.revision if settings.image_backend != "torch" else None,
 )
 text_embedder = TextEmbedder()
@@ -138,7 +139,9 @@ async def lifespan(app: FastAPI):
     if settings.embedding_warmup:
         warmups = (("image", embedder), ("text", text_embedder))
         for kind, model in warmups:
-            task = asyncio.create_task(asyncio.to_thread(run_embedding, model.warmup), name=f"warmup:{kind}")
+            task = asyncio.create_task(
+                asyncio.to_thread(run_embedding, model.warmup), name=f"warmup:{kind}"
+            )
 
             def warmup_done(done: asyncio.Task, label: str = kind) -> None:
                 try:
@@ -433,7 +436,9 @@ async def search_posts(
         if semaphore is None:
             semaphore = asyncio.Semaphore(max(1, settings.embedding_concurrency))
         async with semaphore:
-            vector = await asyncio.to_thread(run_embedding, text_embedder.embed_query, payload.query)
+            vector = await asyncio.to_thread(
+                run_embedding, text_embedder.embed_query, payload.query
+            )
         results = await text_vector_store.search(vector, payload.limit)
         logger.info(
             "post semantic search complete query_length=%d requested=%d results=%d duration_ms=%.1f",

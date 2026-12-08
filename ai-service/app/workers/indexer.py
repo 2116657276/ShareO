@@ -103,8 +103,11 @@ class ImageIndexer:
                     image["image_id"],
                     image["object_key"],
                     image["created_at"],
-                    (self.embedder.revision if settings.image_backend != "torch"
-                     else settings.embedding_revision),
+                    (
+                        self.embedder.revision
+                        if settings.image_backend != "torch"
+                        else settings.embedding_revision
+                    ),
                 ),
             }
             for image, vector in zip(images, vectors, strict=True)
