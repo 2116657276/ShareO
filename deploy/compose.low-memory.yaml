@@ -1,7 +1,54 @@
 services:
+  postgres:
+    command:
+      - postgres
+      - -c
+      - shared_buffers=96MB
+      - -c
+      - effective_cache_size=256MB
+      - -c
+      - work_mem=2MB
+      - -c
+      - maintenance_work_mem=32MB
+      - -c
+      - max_connections=25
+      - -c
+      - max_wal_size=256MB
+      - -c
+      - min_wal_size=64MB
+      - -c
+      - wal_compression=lz4
+  redis:
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
+      - --appendfsync
+      - everysec
+      - --save
+      - ""
+      - --dir
+      - /data
+      - --maxmemory
+      - 48mb
+      - --maxmemory-policy
+      - volatile-lru
+      - --aof-use-rdb-preamble
+      - "yes"
+      - --auto-aof-rewrite-percentage
+      - "100"
+      - --auto-aof-rewrite-min-size
+      - 16mb
+      - --activedefrag
+      - "yes"
   app:
     environment:
+      GOMEMLIMIT: ${SHAREO_GOMEMLIMIT:-112MiB}
       SHAREO_IMAGE_SEARCH_SCORE_THRESHOLD: ${SHAREO_IMAGE_SEARCH_SCORE_THRESHOLD:-0.48}
+      SHAREO_DB_MAX_OPEN_CONNS: ${SHAREO_DB_MAX_OPEN_CONNS:-10}
+      SHAREO_REDIS_POOL_SIZE: ${SHAREO_REDIS_POOL_SIZE:-8}
+      SHAREO_LOG_LEVEL: ${SHAREO_LOG_LEVEL:-info}
+      SHAREO_DISABLE_ACCESS_LOG: ${SHAREO_DISABLE_ACCESS_LOG:-true}
   ai-service:
     environment:
       SHAREO_AI_LOW_MEMORY: "true"

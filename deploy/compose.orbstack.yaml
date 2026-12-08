@@ -1,5 +1,11 @@
 name: shareo-orbstack
 
+x-default-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
 x-ai-build: &ai-build
   context: ../ai-service
   dockerfile: Dockerfile
@@ -38,6 +44,7 @@ x-ai-environment: &ai-environment
 services:
   postgres:
     image: pgvector/pgvector:pg17
+    logging: *default-logging
     environment:
       POSTGRES_DB: ${SHAREO_PG_DATABASE:-shareo}
       POSTGRES_USER: ${SHAREO_PG_ADMIN_USER:-shareo_admin}
@@ -54,6 +61,7 @@ services:
 
   postgres-init:
     image: pgvector/pgvector:pg17
+    logging: *default-logging
     entrypoint: ["/bin/bash", "/bootstrap/scripts/bootstrap_postgres.sh"]
     environment:
       SHAREO_PG_HOST: postgres
@@ -75,6 +83,7 @@ services:
 
   redis:
     image: redis:7-alpine
+    logging: *default-logging
     command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec", "--save", "", "--dir", "/data"]
     volumes:
       - redis_data:/data
@@ -87,6 +96,7 @@ services:
 
   minio:
     image: ${SHAREO_ORBSTACK_MINIO_IMAGE:-shareo-orbstack-minio:latest}
+    logging: *default-logging
     build:
       context: ..
       dockerfile: deploy/Dockerfile.minio
@@ -114,6 +124,7 @@ services:
 
   app:
     image: ${SHAREO_ORBSTACK_APP_IMAGE:-shareo-orbstack-app:latest}
+    logging: *default-logging
     build:
       context: ..
       dockerfile: Dockerfile
@@ -151,7 +162,7 @@ services:
       minio:
         condition: service_healthy
     healthcheck:
-      test: ["CMD-SHELL", "wget -q -O - http://127.0.0.1:8080/healthz >/dev/null"]
+      test: ["CMD", "/app/shareo", "-healthcheck"]
       interval: 5s
       timeout: 3s
       retries: 30
@@ -160,6 +171,7 @@ services:
 
   ai-service:
     image: ${SHAREO_ORBSTACK_AI_IMAGE:-shareo-orbstack-ai:local}
+    logging: *default-logging
     build: *ai-build
     environment: *ai-environment
     volumes:
@@ -183,6 +195,7 @@ services:
 
   llm-fixture:
     image: ${SHAREO_ORBSTACK_AI_IMAGE:-shareo-orbstack-ai:local}
+    logging: *default-logging
     build: *ai-build
     profiles: ["fixture"]
     command:
@@ -203,6 +216,7 @@ services:
   ai-warmup:
     profiles: ["warmup"]
     image: ${SHAREO_ORBSTACK_AI_IMAGE:-shareo-orbstack-ai:local}
+    logging: *default-logging
     build: *ai-build
     environment: *ai-environment
     volumes:

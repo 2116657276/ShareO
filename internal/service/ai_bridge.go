@@ -66,7 +66,7 @@ func (b *AIBridge) Start(ctx context.Context) <-chan struct{} {
 		go func() {
 			defer close(b.stopped)
 			b.publishPending(ctx)
-			ticker := time.NewTicker(2 * time.Second)
+			ticker := time.NewTicker(12 * time.Second)
 			defer ticker.Stop()
 			for {
 				select {

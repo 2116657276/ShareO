@@ -21,10 +21,12 @@ type Config struct {
 }
 
 type ServerConfig struct {
-	Host           string   `mapstructure:"host"`
-	Port           int      `mapstructure:"port"`
-	Mode           string   `mapstructure:"mode"`
-	TrustedOrigins []string `mapstructure:"trusted_origins"`
+	Host             string   `mapstructure:"host"`
+	Port             int      `mapstructure:"port"`
+	Mode             string   `mapstructure:"mode"`
+	LogLevel         string   `mapstructure:"log_level"`
+	DisableAccessLog bool     `mapstructure:"disable_access_log"`
+	TrustedOrigins   []string `mapstructure:"trusted_origins"`
 }
 
 type DatabaseConfig struct {
@@ -172,6 +174,13 @@ func applyEnvOverrides(cfg *Config) error {
 	if v := os.Getenv("SHAREO_DB_TIMEZONE"); v != "" {
 		cfg.Database.Timezone = v
 	}
+	if v := os.Getenv("SHAREO_DB_MAX_OPEN_CONNS"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 || n > 500 {
+			return fmt.Errorf("SHAREO_DB_MAX_OPEN_CONNS must be an integer between 1 and 500")
+		}
+		cfg.Database.MaxOpenConns = n
+	}
 	if v := os.Getenv("SHAREO_JWT_SECRET"); v != "" {
 		cfg.JWT.Secret = v
 	}
@@ -192,6 +201,19 @@ func applyEnvOverrides(cfg *Config) error {
 	}
 	if v := os.Getenv("SHAREO_REDIS_PASSWORD"); v != "" {
 		cfg.Redis.Password = v
+	}
+	if v := os.Getenv("SHAREO_REDIS_POOL_SIZE"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 || n > 500 {
+			return fmt.Errorf("SHAREO_REDIS_POOL_SIZE must be an integer between 1 and 500")
+		}
+		cfg.Redis.PoolSize = n
+	}
+	if v := os.Getenv("SHAREO_LOG_LEVEL"); v != "" {
+		cfg.Server.LogLevel = v
+	}
+	if v := os.Getenv("SHAREO_DISABLE_ACCESS_LOG"); v != "" {
+		cfg.Server.DisableAccessLog = strings.EqualFold(v, "true") || v == "1"
 	}
 	if v := os.Getenv("SHAREO_TRUSTED_ORIGINS"); v != "" {
 		cfg.Server.TrustedOrigins = strings.Split(v, ",")
