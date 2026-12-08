@@ -35,6 +35,8 @@ config.yaml
 .env
 .env.*
 !.env.example
+shareo-r2.env
+r2.env
 *.pem
 *.key
 *.p12

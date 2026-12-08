@@ -1,5 +1,6 @@
 # Apply after compose.orbstack.yaml. Use a pre-created private R2 bucket.
-# Supply its scoped S3 keys via SHAREO_MINIO_ACCESS_KEY and SHAREO_MINIO_SECRET_KEY.
+# Pass the private R2 env file as the last --env-file. Its scoped S3 keys
+# override SHAREO_MINIO_ACCESS_KEY and SHAREO_MINIO_SECRET_KEY from the base env file.
 services:
   minio: !reset null
   app:

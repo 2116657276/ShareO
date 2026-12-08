@@ -164,7 +164,7 @@ shareo_lowmem exec -T ai-service python -m app.commands.reconcile_index --apply
 ### 使用私有 R2 桶
 
 先创建独立的 R2 Standard 私有桶，生成仅限该桶读写的 S3 凭据。将下列变量写入
-`.local/shareo/compose/r2.env`，权限设为 `0600`。端点填 S3 主机名，例如
+`~/shareo-r2.env`，权限设为 `0600`。端点填 S3 主机名，例如
 `account-id.r2.cloudflarestorage.com`，省略协议和路径。
 
 - `SHAREO_R2_ENDPOINT` 与 `SHAREO_R2_BUCKET`
@@ -177,7 +177,7 @@ shareo_lowmem exec -T ai-service python -m app.commands.reconcile_index --apply
 shareo_r2() {
   SHAREO_ORBSTACK_APP_PORT=18081 SHAREO_ORBSTACK_VOLUME_PREFIX=shareo-r2-test \
   docker compose --project-name shareo-r2-test \
-    --env-file .local/shareo/compose/.env --env-file .local/shareo/compose/r2.env \
+    --env-file .local/shareo/compose/.env --env-file "${SHAREO_R2_ENV_FILE:-$HOME/shareo-r2.env}" \
     -f deploy/compose.orbstack.yaml -f deploy/compose.low-memory.yaml \
     -f deploy/compose.r2.yaml "$@"
 }
