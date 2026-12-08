@@ -22,3 +22,31 @@ def test_long_content_is_bounded_and_overlapped():
 def test_invalid_overlap_is_rejected():
     with pytest.raises(ValueError):
         chunk_text("内容", target_size=10, overlap=10)
+
+
+def test_early_boundary_with_long_tail_does_not_produce_degenerate_chunks():
+    text = "前" * 99 + "。" + "后" * 400
+    assert len(text) == 500
+    chunks = chunk_text(text, target_size=400, overlap=80)
+    assert len(chunks) == 3
+    assert all(len(chunk) <= 400 for chunk in chunks)
+    assert chunks[0] == text[:100]
+    assert chunks[1] == text[20:420]
+    assert chunks[2] == text[340:500]
+
+
+def test_chunk_coverage_invariant_and_no_string_deduplication():
+    repeated = "完全相同的句子。" * 80
+    chunks = chunk_text(repeated, target_size=100, overlap=20)
+    assert len(chunks) >= 7
+    assert chunks[0].startswith("完全相同的句子。")
+    assert chunks[-1].endswith("完全相同的句子。")
+    assert all(len(chunk) <= 100 for chunk in chunks)
+    # Coverage check: every character of normalized text is covered without gaps.
+    cursor = 0
+    for chunk in chunks:
+        pos = repeated.find(chunk, max(0, cursor - 20))
+        assert pos != -1 and pos <= cursor
+        assert pos + len(chunk) > cursor
+        cursor = pos + len(chunk)
+    assert cursor == len(repeated)

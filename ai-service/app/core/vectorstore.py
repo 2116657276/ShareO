@@ -158,10 +158,30 @@ class ImageVectorStore:
         }
 
     async def inventory(self) -> list[dict[str, Any]]:
+        return await self.inventory_range()
+
+    async def inventory_range(
+        self,
+        *,
+        after_post_id: int = 0,
+        max_post_id: int | None = None,
+        limit: int | None = None,
+    ) -> list[dict[str, Any]]:
         await self.ensure_collection()
-        rows = await self.database.fetch_all(
-            f"SELECT image_id, post_id, model_revision FROM ai.{self.table} ORDER BY image_id"
+        conditions = ["post_id > %s"]
+        params: list[Any] = [int(after_post_id)]
+        if max_post_id is not None:
+            conditions.append("post_id <= %s")
+            params.append(int(max_post_id))
+        query = (
+            f"SELECT image_id, post_id, model_revision FROM ai.{self.table} "
+            f"WHERE {' AND '.join(conditions)} "
+            "ORDER BY post_id, image_id"
         )
+        if limit is not None:
+            query += " LIMIT %s"
+            params.append(int(limit))
+        rows = await self.database.fetch_all(query, tuple(params))
         return [
             {
                 "image_id": int(row["image_id"]),

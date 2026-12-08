@@ -20,11 +20,15 @@ class TextEmbedder:
         model_name: str | None = None,
         cache_dir: str | None = None,
         model_factory: Any = None,
+        batch_size: int | None = None,
+        model_revision: str | None = None,
     ) -> None:
         self.model_name = model_name or settings.text_embedding_model
+        self.revision = model_revision or self.model_name
         configured_cache = settings.text_model_cache_dir or settings.model_cache_dir
         self.cache_dir = cache_dir if cache_dir is not None else configured_cache
         self._model_factory = model_factory
+        self._batch_size = batch_size
         self._model: Any = None
         self._state = "idle"
         self._error = ""
@@ -87,15 +91,29 @@ class TextEmbedder:
     def warmup(self) -> None:
         self._load()
 
-    def embed_documents(self, documents: list[str]) -> list[list[float]]:
+    def _effective_batch_size(self, batch_size: int | None = None) -> int:
+        if batch_size is not None:
+            return max(1, int(batch_size))
+        if self._batch_size is not None:
+            return max(1, int(self._batch_size))
+        return max(1, int(settings.embedding_batch_size))
+
+    def embed_documents(
+        self, documents: list[str], batch_size: int | None = None
+    ) -> list[list[float]]:
         if not documents:
             return []
         started = time.perf_counter()
         self._load()
-        vectors = [self._normalized(item) for item in self._model.passage_embed(documents)]
+        effective_batch_size = self._effective_batch_size(batch_size)
+        vectors = [
+            self._normalized(item)
+            for item in self._model.passage_embed(documents, batch_size=effective_batch_size)
+        ]
         logger.info(
-            "text passage encode complete count=%d duration_ms=%.1f",
+            "text passage encode complete count=%d batch_size=%d duration_ms=%.1f",
             len(documents),
+            effective_batch_size,
             (time.perf_counter() - started) * 1000,
         )
         return vectors

@@ -7,7 +7,7 @@ from typing import Any
 
 from app.core.embedding import run_embedding
 from app.config import settings
-from app.rag.chunking import chunk_text
+from app.rag.chunking import chunk_text, chunk_version, source_content_hash
 from app.rag.embedding import TextEmbedder
 from app.rag.vectorstore import TextVectorStore
 
@@ -30,8 +30,9 @@ class TextIndexer:
 
     async def replace_post(self, payload: dict[str, Any]) -> None:
         post_id = int(payload["post_id"])
+        content = str(payload.get("content", ""))
         chunks = chunk_text(
-            str(payload.get("content", "")),
+            content,
             target_size=settings.chunk_size,
             overlap=settings.chunk_overlap,
         )
@@ -49,6 +50,10 @@ class TextIndexer:
         )
         if len(vectors) != len(chunks):
             raise RuntimeError("text embedding count does not match chunk count")
+        content_hash = source_content_hash(content)
+        version = chunk_version(settings.chunk_size, settings.chunk_overlap)
+        model_revision = getattr(self.embedder, "revision", self.embedder.model_name)
+        chunk_count = len(chunks)
         points = []
         for chunk_no, (chunk, vector) in enumerate(zip(chunks, vectors, strict=True)):
             chunk_id = f"{post_id}:{chunk_no}"
@@ -61,6 +66,10 @@ class TextIndexer:
                         "chunk_id": chunk_id,
                         "chunk_text": chunk,
                         "model_name": self.embedder.model_name,
+                        "model_revision": model_revision,
+                        "source_content_hash": content_hash,
+                        "chunk_version": version,
+                        "chunk_count": chunk_count,
                         "created_at": str(payload.get("created_at", "")),
                     },
                 }

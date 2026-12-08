@@ -63,12 +63,17 @@ class TextVectorStore:
                     await cursor.execute(
                         """
                         INSERT INTO ai.post_chunk_embeddings
-                            (id, post_id, chunk_id, chunk_text, model_name, created_at, embedding)
-                        VALUES (%s, %s, %s, %s, %s, %s, %s)
+                            (id, post_id, chunk_id, chunk_text, model_name, model_revision,
+                             source_content_hash, chunk_version, chunk_count, created_at, embedding)
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                         ON CONFLICT (chunk_id) DO UPDATE SET
                             post_id = EXCLUDED.post_id,
                             chunk_text = EXCLUDED.chunk_text,
                             model_name = EXCLUDED.model_name,
+                            model_revision = EXCLUDED.model_revision,
+                            source_content_hash = EXCLUDED.source_content_hash,
+                            chunk_version = EXCLUDED.chunk_version,
+                            chunk_count = EXCLUDED.chunk_count,
                             created_at = EXCLUDED.created_at,
                             embedding = EXCLUDED.embedding
                         """,
@@ -78,6 +83,10 @@ class TextVectorStore:
                             chunk_id,
                             str(payload["chunk_text"]),
                             str(payload.get("model_name", "")),
+                            str(payload.get("model_revision", payload.get("model_name", ""))),
+                            str(payload.get("source_content_hash", "")),
+                            str(payload.get("chunk_version", "")),
+                            int(payload.get("chunk_count", len(points))),
                             payload.get("created_at"),
                             Vector(list(item["vector"])),
                         ),
@@ -126,15 +135,41 @@ class TextVectorStore:
         }
 
     async def inventory(self) -> list[dict[str, Any]]:
+        return await self.inventory_range()
+
+    async def inventory_range(
+        self,
+        *,
+        after_post_id: int = 0,
+        max_post_id: int | None = None,
+        limit: int | None = None,
+    ) -> list[dict[str, Any]]:
         await self.ensure_collection()
-        rows = await self.database.fetch_all(
-            "SELECT post_id, chunk_id, model_name FROM ai.post_chunk_embeddings ORDER BY post_id, chunk_id"
+        conditions = ["post_id > %s"]
+        params: list[Any] = [int(after_post_id)]
+        if max_post_id is not None:
+            conditions.append("post_id <= %s")
+            params.append(int(max_post_id))
+        query = (
+            "SELECT post_id, chunk_id, model_name, model_revision, "
+            "source_content_hash, chunk_version, chunk_count "
+            "FROM ai.post_chunk_embeddings "
+            f"WHERE {' AND '.join(conditions)} "
+            "ORDER BY post_id, chunk_id"
         )
+        if limit is not None:
+            query += " LIMIT %s"
+            params.append(int(limit))
+        rows = await self.database.fetch_all(query, tuple(params))
         return [
             {
                 "post_id": int(row["post_id"]),
                 "chunk_id": str(row["chunk_id"]),
                 "model_name": str(row["model_name"]),
+                "model_revision": str(row.get("model_revision") or row["model_name"]),
+                "source_content_hash": str(row.get("source_content_hash", "")),
+                "chunk_version": str(row.get("chunk_version", "")),
+                "chunk_count": int(row.get("chunk_count", 0)),
             }
             for row in rows
         ]
