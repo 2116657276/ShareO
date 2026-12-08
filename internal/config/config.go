@@ -79,6 +79,7 @@ type MinIOConfig struct {
 	SecretKey string `mapstructure:"secret_key"`
 	Bucket    string `mapstructure:"bucket"`
 	UseSSL    bool   `mapstructure:"use_ssl"`
+	R2        bool   `mapstructure:"r2"`
 }
 
 type JWTConfig struct {
@@ -129,8 +130,10 @@ func Load(path string) (*Config, error) {
 //	SHAREO_PG_DATABASE       — PostgreSQL database name
 //	SHAREO_DB_PASSWORD       — database password
 //	SHAREO_JWT_SECRET        — JWT signing secret
-//	SHAREO_MINIO_ACCESS_KEY  — MinIO access key
-//	SHAREO_MINIO_SECRET_KEY  — MinIO secret key
+//	SHAREO_MINIO_ACCESS_KEY  — S3 access key
+//	SHAREO_MINIO_SECRET_KEY  — S3 secret key
+//	SHAREO_R2_ENDPOINT       — R2 S3 endpoint host
+//	SHAREO_R2_BUCKET         — pre-created private R2 bucket
 //	SHAREO_REDIS_PASSWORD    — Redis password
 //	SHAREO_TRUSTED_ORIGINS   — comma-separated exact origins for browser/WS requests
 //	SHAREO_SERVER_HOST       — Go HTTP bind host (defaults to 127.0.0.1)
@@ -171,6 +174,15 @@ func applyEnvOverrides(cfg *Config) error {
 	}
 	if v := os.Getenv("SHAREO_JWT_SECRET"); v != "" {
 		cfg.JWT.Secret = v
+	}
+	r2Endpoint, r2Bucket := os.Getenv("SHAREO_R2_ENDPOINT"), os.Getenv("SHAREO_R2_BUCKET")
+	if (r2Endpoint == "") != (r2Bucket == "") {
+		return fmt.Errorf("SHAREO_R2_ENDPOINT and SHAREO_R2_BUCKET must be set together")
+	}
+	if r2Endpoint != "" {
+		cfg.MinIO.Endpoint = r2Endpoint
+		cfg.MinIO.Bucket = r2Bucket
+		cfg.MinIO.R2 = true
 	}
 	if v := os.Getenv("SHAREO_MINIO_ACCESS_KEY"); v != "" {
 		cfg.MinIO.AccessKey = v

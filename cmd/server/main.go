@@ -104,9 +104,9 @@ func main() {
 		log.Fatalf("Failed to init Redis: %v", err)
 	}
 
-	// Init MinIO
-	if err := initWithRetry("MinIO", func() error { return upload.Init(cfg.MinIO) }); err != nil {
-		log.Fatalf("Failed to init MinIO: %v", err)
+	// Init object storage
+	if err := initWithRetry("object storage", func() error { return upload.Init(cfg.MinIO) }); err != nil {
+		log.Fatalf("Failed to init object storage: %v", err)
 	}
 	appCtx, cancelApp := context.WithCancel(context.Background())
 	defer cancelApp()
@@ -168,7 +168,7 @@ func main() {
 
 	addr := net.JoinHostPort(cfg.Server.Host, strconv.Itoa(cfg.Server.Port))
 	slog.Info("ShareO server starting", "addr", addr, "mode", cfg.Server.Mode)
-	slog.Info("MinIO bucket configured", "bucket", cfg.MinIO.Bucket)
+	slog.Info("Object storage bucket configured", "bucket", cfg.MinIO.Bucket)
 
 	// Print helpful startup info
 	fmt.Println()

@@ -15,28 +15,36 @@ var bucketName string
 var maxSize int64 = 50 * 1024 * 1024 // 50MB
 
 func Init(cfg config.MinIOConfig) error {
-	var err error
-	Client, err = minio.New(cfg.Endpoint, &minio.Options{
+	options := &minio.Options{
 		Creds:  credentials.NewStaticV4(cfg.AccessKey, cfg.SecretKey, ""),
 		Secure: cfg.UseSSL,
-	})
+	}
+	if cfg.R2 {
+		options.Secure = true
+		options.Region = "auto"
+		options.BucketLookup = minio.BucketLookupPath
+	}
+	client, err := minio.New(cfg.Endpoint, options)
 	if err != nil {
-		return fmt.Errorf("failed to init minio: %w", err)
+		return fmt.Errorf("failed to init S3 client: %w", err)
 	}
 
-	bucketName = cfg.Bucket
 	ctx := context.Background()
-	exists, err := Client.BucketExists(ctx, bucketName)
+	exists, err := client.BucketExists(ctx, cfg.Bucket)
 	if err != nil {
 		return fmt.Errorf("failed to check bucket: %w", err)
 	}
 	if !exists {
-		if err := Client.MakeBucket(ctx, bucketName, minio.MakeBucketOptions{}); err != nil {
+		if cfg.R2 {
+			return fmt.Errorf("R2 bucket %q must be created before startup", cfg.Bucket)
+		}
+		if err := client.MakeBucket(ctx, cfg.Bucket, minio.MakeBucketOptions{}); err != nil {
 			return fmt.Errorf("failed to create bucket: %w", err)
 		}
 	}
 
-	fmt.Println("MinIO connected, bucket ready:", bucketName)
+	Client, bucketName = client, cfg.Bucket
+	fmt.Println("Object storage connected, bucket ready:", bucketName)
 	return nil
 }
 

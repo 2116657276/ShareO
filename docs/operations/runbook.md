@@ -161,6 +161,35 @@ shareo_lowmem exec -T ai-service python -m app.commands.reconcile_index --apply
 回到原版时在同一 Compose 项目只传基础配置，重建 app/AI 容器，再运行索引对账补齐期间变更。
 短测完使用该项目的 `stop`，保留卷供检查。
 
+### 使用私有 R2 桶
+
+先创建独立的 R2 Standard 私有桶，生成仅限该桶读写的 S3 凭据。将下列变量写入
+`.local/shareo/compose/r2.env`，权限设为 `0600`。端点填 S3 主机名，例如
+`account-id.r2.cloudflarestorage.com`，省略协议和路径。
+
+- `SHAREO_R2_ENDPOINT` 与 `SHAREO_R2_BUCKET`
+- `SHAREO_MINIO_ACCESS_KEY` 与 `SHAREO_MINIO_SECRET_KEY`，值分别为 R2 的 Access Key ID 与 Secret Access Key
+
+采用独立项目、应用端口和卷前缀试跑，避免测试数据库中的图片路径指向已有 MinIO 项目。
+第二个环境文件使 R2 的凭据覆盖同名的本地 MinIO 凭据。
+
+```bash
+shareo_r2() {
+  SHAREO_ORBSTACK_APP_PORT=18081 SHAREO_ORBSTACK_VOLUME_PREFIX=shareo-r2-test \
+  docker compose --project-name shareo-r2-test \
+    --env-file .local/shareo/compose/.env --env-file .local/shareo/compose/r2.env \
+    -f deploy/compose.orbstack.yaml -f deploy/compose.low-memory.yaml \
+    -f deploy/compose.r2.yaml "$@"
+}
+
+shareo_r2 config --services
+shareo_r2 up --detach --build --wait
+```
+
+服务清单应包含 Go、AI、Redis、PostgreSQL 和初始化服务。通过 ShareO 上传并审核合成图片，
+验证原图、缩略图和搜图索引。使用 `shareo_r2 stop` 暂停试跑。
+替换已有部署的对象存储前，先迁移对象并核对对象键，再停止旧项目的 MinIO。
+
 ## 索引运维
 
 ```bash
