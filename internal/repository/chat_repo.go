@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -14,6 +15,11 @@ import (
 	"github.com/zhoujianlin/ShareO/internal/model"
 	"github.com/zhoujianlin/ShareO/internal/repository/sqlcgen"
 )
+
+func useMaterializedUnread() bool {
+	v := strings.TrimSpace(os.Getenv("SHAREO_USE_MATERIALIZED_UNREAD"))
+	return !strings.EqualFold(v, "false") && v != "0"
+}
 
 type ChatRepo struct {
 	db *pgxpool.Pool
@@ -105,13 +111,111 @@ func (r *ChatRepo) ListConversations(ctx context.Context, userID int64) ([]model
 }
 
 type ConversationPreview struct {
-	Conversation model.Conversation
-	LastMessage  *model.Message
-	Members      []model.ConversationMember
-	UnreadCount  int64
+	Conversation  model.Conversation
+	LastMessage   *model.Message
+	Members       []model.ConversationMember
+	UnreadCount   int64
+	FollowedAt    *time.Time
+	HasFollowedAt bool
 }
 
 func (r *ChatRepo) ListConversationPreviews(ctx context.Context, userID int64) ([]ConversationPreview, error) {
+	if !useMaterializedUnread() {
+		return r.listConversationPreviewsLegacy(ctx, userID)
+	}
+	rows, err := sqlcgen.New(r.db).ListConversationPreviews(ctx, sqlcgen.ListConversationPreviewsParams{
+		UserID:     userID,
+		LimitCount: maxListedConversations,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if len(rows) == 0 {
+		return []ConversationPreview{}, nil
+	}
+	result := make([]ConversationPreview, 0, len(rows))
+	for _, row := range rows {
+		selfUser := &model.User{
+			ID:        userID,
+			Username:  row.SelfUsername,
+			AvatarURL: row.SelfAvatarURL,
+			Bio:       row.SelfBio,
+			IsBot:     int8(row.SelfIsBot),
+		}
+		members := make([]model.ConversationMember, 0, 2)
+		members = append(members, model.ConversationMember{
+			ID:                row.SelfMemberID,
+			ConversationID:    row.ConversationID,
+			UserID:            userID,
+			LastReadMessageID: row.SelfLastReadMessageID,
+			UnreadCount:       int(row.SelfUnreadCount),
+			JoinedAt:          row.SelfJoinedAt,
+			User:              selfUser,
+		})
+		var peerUser *model.User
+		if row.PeerMemberID != nil && row.PeerUserID != nil {
+			peerUser = &model.User{ID: *row.PeerUserID}
+			if row.PeerUsername != nil {
+				peerUser.Username = *row.PeerUsername
+			}
+			if row.PeerAvatarURL != nil {
+				peerUser.AvatarURL = *row.PeerAvatarURL
+			}
+			if row.PeerBio != nil {
+				peerUser.Bio = *row.PeerBio
+			}
+			if row.PeerIsBot != nil {
+				peerUser.IsBot = int8(*row.PeerIsBot)
+			}
+			peerMember := model.ConversationMember{
+				ID:             *row.PeerMemberID,
+				ConversationID: row.ConversationID,
+				UserID:         *row.PeerUserID,
+				User:           peerUser,
+			}
+			if row.PeerLastReadMessageID != nil {
+				peerMember.LastReadMessageID = *row.PeerLastReadMessageID
+			}
+			if row.PeerJoinedAt != nil {
+				peerMember.JoinedAt = *row.PeerJoinedAt
+			}
+			members = append(members, peerMember)
+		}
+		var lastMsg *model.Message
+		if row.LastMsgID != nil && row.LastMsgSenderID != nil && row.LastMsgContent != nil && row.LastMsgCreatedAt != nil {
+			sender := selfUser
+			if *row.LastMsgSenderID != userID {
+				sender = peerUser
+			}
+			lastMsg = &model.Message{
+				ID:             *row.LastMsgID,
+				ConversationID: row.ConversationID,
+				SenderID:       *row.LastMsgSenderID,
+				Content:        *row.LastMsgContent,
+				Meta:           row.LastMsgMeta,
+				CreatedAt:      *row.LastMsgCreatedAt,
+				Sender:         sender,
+			}
+		}
+		result = append(result, ConversationPreview{
+			Conversation: model.Conversation{
+				ID:            row.ConversationID,
+				DmKey:         row.DmKey,
+				LastMessageID: row.LastMessageID,
+				CreatedAt:     row.ConversationCreatedAt,
+				UpdatedAt:     row.ConversationUpdatedAt,
+			},
+			LastMessage:   lastMsg,
+			Members:       members,
+			UnreadCount:   int64(row.SelfUnreadCount),
+			FollowedAt:    row.FollowedAt,
+			HasFollowedAt: true,
+		})
+	}
+	return result, nil
+}
+
+func (r *ChatRepo) listConversationPreviewsLegacy(ctx context.Context, userID int64) ([]ConversationPreview, error) {
 	conversations, err := r.ListConversations(ctx, userID)
 	if err != nil || len(conversations) == 0 {
 		return []ConversationPreview{}, err
@@ -131,8 +235,7 @@ func (r *ChatRepo) ListConversationPreviews(ctx context.Context, userID int64) (
 
 	rows, err := r.db.Query(ctx, `
         SELECT latest.id, latest.conversation_id, latest.sender_id, latest.content, latest.meta, latest.created_at,
-            sender.id, sender.username, sender.password_hash, sender.email, sender.avatar_url, sender.bio,
-            sender.role, sender.status, sender.is_bot, sender.session_version, sender.created_at, sender.updated_at
+            sender.id, sender.username, sender.avatar_url, sender.bio, sender.is_bot
         FROM conversations AS c
         JOIN LATERAL (
             SELECT m.* FROM messages AS m WHERE m.conversation_id = c.id ORDER BY m.id DESC LIMIT 1
@@ -147,8 +250,7 @@ func (r *ChatRepo) ListConversationPreviews(ctx context.Context, userID int64) (
 		sender := new(model.User)
 		message.Sender = sender
 		err := row.Scan(&message.ID, &message.ConversationID, &message.SenderID, &message.Content, &message.Meta, &message.CreatedAt,
-			&sender.ID, &sender.Username, &sender.PasswordHash, &sender.Email, &sender.AvatarURL, &sender.Bio,
-			&sender.Role, &sender.Status, &sender.IsBot, &sender.SessionVersion, &sender.CreatedAt, &sender.UpdatedAt)
+			&sender.ID, &sender.Username, &sender.AvatarURL, &sender.Bio, &sender.IsBot)
 		return message, err
 	})
 	if err != nil {
@@ -225,7 +327,9 @@ func (r *ChatRepo) CreateMessage(ctx context.Context, msg *model.Message) error 
 	return r.CreateMessageWithBotTask(ctx, msg, false)
 }
 
-// CreateMessageWithBotTask commits the message, read marker, and optional outbox row together.
+// CreateMessageWithBotTask commits the message, read marker, materialized unread_count,
+// and optional outbox row together under the global lock order:
+// user pending quota lock -> conversation row lock -> conversation_members (id ASC).
 func (r *ChatRepo) CreateMessageWithBotTask(ctx context.Context, msg *model.Message, enqueueBotTask bool) error {
 	return pgx.BeginFunc(ctx, r.db, func(tx pgx.Tx) error {
 		queries := sqlcgen.New(r.db).WithTx(tx)
@@ -241,19 +345,56 @@ func (r *ChatRepo) CreateMessageWithBotTask(ctx context.Context, msg *model.Mess
 				return ErrBotTaskCapacity
 			}
 		}
-		if err := insertMessage(ctx, tx, queries, msg); err != nil {
+		if err := insertMessageLocked(ctx, tx, queries, msg, false); err != nil {
 			return err
 		}
 		if enqueueBotTask {
 			return queries.EnqueueBotTask(ctx, sqlcgen.EnqueueBotTaskParams{
-				ConversationID: msg.ConversationID, MessageID: msg.ID,
+				ConversationID: msg.ConversationID, MessageID: msg.ID, SenderID: msg.SenderID,
 			})
 		}
 		return nil
 	})
 }
 
-func insertMessage(ctx context.Context, tx pgx.Tx, queries *sqlcgen.Queries, msg *model.Message) error {
+// insertMessageLocked acquires conversation row lock (unless alreadyHeld) before assigning
+// a new message ID, then locks members in id ASC order, inserts the message, updates
+// conversations.last_message_id, resets sender unread_count, and increments peers' unread_count.
+func insertMessageLocked(ctx context.Context, tx pgx.Tx, queries *sqlcgen.Queries, msg *model.Message, convAlreadyLocked bool) error {
+	if !convAlreadyLocked {
+		var convID int64
+		if err := tx.QueryRow(ctx, "SELECT id FROM conversations WHERE id = $1 FOR UPDATE", msg.ConversationID).Scan(&convID); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return ErrNotFound
+			}
+			return err
+		}
+	}
+	// Lock member rows in deterministic id ASC order to prevent deadlocks.
+	memberRows, err := tx.Query(ctx, "SELECT user_id FROM conversation_members WHERE conversation_id = $1 ORDER BY id ASC FOR UPDATE", msg.ConversationID)
+	if err != nil {
+		return err
+	}
+	senderIsMember := false
+	for memberRows.Next() {
+		var uid int64
+		if scanErr := memberRows.Scan(&uid); scanErr != nil {
+			memberRows.Close()
+			return scanErr
+		}
+		if uid == msg.SenderID {
+			senderIsMember = true
+		}
+	}
+	if err := memberRows.Err(); err != nil {
+		memberRows.Close()
+		return err
+	}
+	memberRows.Close()
+	if !senderIsMember {
+		return ErrNotFound
+	}
+
 	if err := tx.QueryRow(ctx, `
         INSERT INTO messages (conversation_id, sender_id, content, meta)
         VALUES ($1, $2, $3, $4::jsonb) RETURNING id, created_at`,
@@ -261,15 +402,22 @@ func insertMessage(ctx context.Context, tx pgx.Tx, queries *sqlcgen.Queries, msg
 	).Scan(&msg.ID, &msg.CreatedAt); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(ctx, "UPDATE conversations SET updated_at = CURRENT_TIMESTAMP WHERE id = $1", msg.ConversationID); err != nil {
+	if _, err := tx.Exec(ctx, "UPDATE conversations SET updated_at = CURRENT_TIMESTAMP, last_message_id = $2 WHERE id = $1", msg.ConversationID, msg.ID); err != nil {
 		return err
 	}
 	updated, err := queries.AdvanceReadMarker(ctx, sqlcgen.AdvanceReadMarkerParams{
 		MessageID: msg.ID, ConversationID: msg.ConversationID, UserID: msg.SenderID,
 	})
-	if err == nil && updated == 0 {
+	if err != nil {
+		return err
+	}
+	if updated == 0 {
 		return ErrNotFound
 	}
+	_, err = tx.Exec(ctx, `
+        UPDATE conversation_members
+        SET unread_count = unread_count + 1
+        WHERE conversation_id = $1 AND user_id <> $2`, msg.ConversationID, msg.SenderID)
 	return err
 }
 
@@ -399,6 +547,14 @@ func (r *ChatRepo) CreateBotReplyWithMeta(ctx context.Context, sourceMessageID, 
 	var result *model.Message
 	created := false
 	err := pgx.BeginFunc(ctx, r.db, func(tx pgx.Tx) error {
+		// Global lock order: conversation row lock -> source message -> cited posts (id ASC) -> members (id ASC).
+		var lockedConvID int64
+		if err := tx.QueryRow(ctx, "SELECT id FROM conversations WHERE id = $1 FOR UPDATE", conversationID).Scan(&lockedConvID); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return ErrInvalidBotConversation
+			}
+			return err
+		}
 		source, err := selectRow[model.Message](ctx, tx, "SELECT * FROM messages WHERE id = $1 FOR UPDATE", sourceMessageID)
 		if err != nil {
 			return err
@@ -440,7 +596,7 @@ func (r *ChatRepo) CreateBotReplyWithMeta(ctx context.Context, sourceMessageID, 
 		}
 		meta := string(rawMeta)
 		message := &model.Message{ConversationID: conversationID, SenderID: bot.ID, Content: content, Meta: &meta, Sender: bot}
-		if err := insertMessage(ctx, tx, queries, message); err != nil {
+		if err := insertMessageLocked(ctx, tx, queries, message, true); err != nil {
 			if errors.Is(err, ErrNotFound) {
 				return ErrInvalidBotConversation
 			}
@@ -532,35 +688,182 @@ func (r *ChatRepo) GetRecentMessages(ctx context.Context, convID int64, n int) (
 
 func (r *ChatRepo) UpdateReadMarker(ctx context.Context, convID, userID, messageID int64) error {
 	return pgx.BeginFunc(ctx, r.db, func(tx pgx.Tx) error {
-		var membershipID int64
+		// Global lock order: conversation row lock -> conversation_members row lock.
+		var lastMessageID int64
 		if err := tx.QueryRow(ctx, `
-            SELECT id FROM conversation_members WHERE conversation_id = $1 AND user_id = $2 FOR UPDATE`, convID, userID).Scan(&membershipID); err != nil {
+            SELECT COALESCE(last_message_id, 0) FROM conversations WHERE id = $1 FOR UPDATE`, convID).Scan(&lastMessageID); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return ErrNotFound
+			}
+			return err
+		}
+		var membershipID, oldLastRead int64
+		var currentUnread int
+		if err := tx.QueryRow(ctx, `
+            SELECT id, last_read_message_id, unread_count
+            FROM conversation_members
+            WHERE conversation_id = $1 AND user_id = $2
+            FOR UPDATE`, convID, userID).Scan(&membershipID, &oldLastRead, &currentUnread); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return ErrNotFound
+			}
 			return err
 		}
 		var existing int64
 		if err := tx.QueryRow(ctx, "SELECT id FROM messages WHERE id = $1 AND conversation_id = $2", messageID, convID).Scan(&existing); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return ErrNotFound
+			}
 			return err
 		}
-		_, err := tx.Exec(ctx, "UPDATE conversation_members SET last_read_message_id = GREATEST(last_read_message_id, $2) WHERE id = $1",
-			membershipID, messageID)
+		newLastRead := max(oldLastRead, messageID)
+		if newLastRead <= oldLastRead {
+			// Replay of an older or equal read marker: do not modify unread_count.
+			return nil
+		}
+		if lastMessageID > 0 && newLastRead >= lastMessageID {
+			_, err := tx.Exec(ctx, `
+                UPDATE conversation_members
+                SET last_read_message_id = $2, unread_count = 0
+                WHERE id = $1`, membershipID, newLastRead)
+			return err
+		}
+		var readDelta int
+		if err := tx.QueryRow(ctx, `
+            SELECT COUNT(*)::integer FROM messages
+            WHERE conversation_id = $1 AND id > $2 AND id <= $3 AND sender_id <> $4`,
+			convID, oldLastRead, newLastRead, userID).Scan(&readDelta); err != nil {
+			return err
+		}
+		newUnread := max(0, currentUnread-readDelta)
+		_, err := tx.Exec(ctx, `
+            UPDATE conversation_members
+            SET last_read_message_id = $2, unread_count = $3
+            WHERE id = $1`, membershipID, newLastRead, newUnread)
 		return err
 	})
 }
 
 func (r *ChatRepo) GetUnreadCount(ctx context.Context, userID int64) (int64, error) {
+	if !useMaterializedUnread() {
+		var count int64
+		err := r.db.QueryRow(ctx, `
+            SELECT count(*) FROM messages AS m JOIN conversation_members AS cm ON cm.conversation_id = m.conversation_id
+            WHERE cm.user_id = $1 AND m.id > cm.last_read_message_id AND m.sender_id <> $1`, userID).Scan(&count)
+		return count, err
+	}
 	var count int64
 	err := r.db.QueryRow(ctx, `
-        SELECT count(*) FROM messages AS m JOIN conversation_members AS cm ON cm.conversation_id = m.conversation_id
-        WHERE cm.user_id = $1 AND m.id > cm.last_read_message_id AND m.sender_id <> $1`, userID).Scan(&count)
+        SELECT COALESCE(SUM(unread_count), 0)::bigint FROM conversation_members WHERE user_id = $1`, userID).Scan(&count)
 	return count, err
 }
 
 func (r *ChatRepo) GetConversationUnreadCount(ctx context.Context, convID, userID int64) (int64, error) {
+	if !useMaterializedUnread() {
+		var count int64
+		err := r.db.QueryRow(ctx, `
+            SELECT count(*) FROM messages AS m JOIN conversation_members AS cm ON cm.conversation_id = m.conversation_id
+            WHERE cm.conversation_id = $1 AND cm.user_id = $2 AND m.id > cm.last_read_message_id AND m.sender_id <> $2`, convID, userID).Scan(&count)
+		return count, err
+	}
 	var count int64
 	err := r.db.QueryRow(ctx, `
-        SELECT count(*) FROM messages AS m JOIN conversation_members AS cm ON cm.conversation_id = m.conversation_id
-        WHERE cm.conversation_id = $1 AND cm.user_id = $2 AND m.id > cm.last_read_message_id AND m.sender_id <> $2`, convID, userID).Scan(&count)
+        SELECT unread_count::bigint FROM conversation_members WHERE conversation_id = $1 AND user_id = $2`, convID, userID).Scan(&count)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, nil
+	}
 	return count, err
+}
+
+// UnreadDrift describes any discrepancy found during shadow verification between
+// materialized unread_count/last_message_id and the authoritative messages table.
+type UnreadDrift struct {
+	ConversationID int64
+	UserID         int64
+	Materialized   int64
+	Authoritative  int64
+}
+
+// BackfillMaterializedUnread locks conversations in ascending ID order and recomputes
+// conversations.last_message_id and conversation_members.unread_count safely.
+func (r *ChatRepo) BackfillMaterializedUnread(ctx context.Context) (int, error) {
+	rows, err := r.db.Query(ctx, "SELECT id FROM conversations ORDER BY id ASC")
+	if err != nil {
+		return 0, err
+	}
+	var convIDs []int64
+	for rows.Next() {
+		var id int64
+		if scanErr := rows.Scan(&id); scanErr != nil {
+			rows.Close()
+			return 0, scanErr
+		}
+		convIDs = append(convIDs, id)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	updated := 0
+	for _, convID := range convIDs {
+		if err := pgx.BeginFunc(ctx, r.db, func(tx pgx.Tx) error {
+			var locked int64
+			if err := tx.QueryRow(ctx, "SELECT id FROM conversations WHERE id = $1 FOR UPDATE", convID).Scan(&locked); err != nil {
+				if errors.Is(err, pgx.ErrNoRows) {
+					return nil
+				}
+				return err
+			}
+			if _, err := tx.Exec(ctx, `
+                UPDATE conversations
+                SET last_message_id = (SELECT MAX(id) FROM messages WHERE conversation_id = $1)
+                WHERE id = $1`, convID); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(ctx, `
+                UPDATE conversation_members AS cm
+                SET unread_count = (
+                    SELECT COUNT(*)::integer FROM messages AS m
+                    WHERE m.conversation_id = $1 AND m.id > cm.last_read_message_id AND m.sender_id <> cm.user_id
+                )
+                WHERE cm.conversation_id = $1`, convID); err != nil {
+				return err
+			}
+			updated++
+			return nil
+		}); err != nil {
+			return updated, err
+		}
+	}
+	return updated, nil
+}
+
+// VerifyMaterializedUnread compares materialized unread_count against authoritative
+// COUNT(*) from messages across all conversation memberships.
+func (r *ChatRepo) VerifyMaterializedUnread(ctx context.Context) ([]UnreadDrift, error) {
+	rows, err := r.db.Query(ctx, `
+        SELECT cm.conversation_id, cm.user_id, cm.unread_count::bigint AS materialized,
+               (SELECT COUNT(*) FROM messages AS m
+                WHERE m.conversation_id = cm.conversation_id
+                  AND m.id > cm.last_read_message_id
+                  AND m.sender_id <> cm.user_id) AS authoritative
+        FROM conversation_members AS cm
+        ORDER BY cm.conversation_id ASC, cm.user_id ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var drifts []UnreadDrift
+	for rows.Next() {
+		var d UnreadDrift
+		if err := rows.Scan(&d.ConversationID, &d.UserID, &d.Materialized, &d.Authoritative); err != nil {
+			return nil, err
+		}
+		if d.Materialized != d.Authoritative {
+			drifts = append(drifts, d)
+		}
+	}
+	return drifts, rows.Err()
 }
 
 func (r *ChatRepo) SearchActiveUsers(ctx context.Context, query string, excludeUserID int64, limit int) ([]model.User, error) {

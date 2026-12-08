@@ -162,16 +162,26 @@ func (s *AuthService) UpdateProfile(userID int64, avatarURL, bio, email string) 
 		"bio":        bio,
 		"email":      email,
 	}
-	return s.userRepo.UpdateFields(userID, updates)
+	err := s.userRepo.UpdateFields(userID, updates)
+	if err == nil {
+		InvalidateAllConversationCaches()
+		InvalidateFeedL1Cache()
+	}
+	return err
 }
 
 // UpdateProfileWeb only updates fields submitted via the web settings form (email, bio).
 // It does NOT touch avatar_url, preventing the form from clearing API-uploaded avatars.
 func (s *AuthService) UpdateProfileWeb(userID int64, email, bio string) error {
-	return s.userRepo.UpdateFields(userID, map[string]interface{}{
+	err := s.userRepo.UpdateFields(userID, map[string]interface{}{
 		"email": email,
 		"bio":   bio,
 	})
+	if err == nil {
+		InvalidateAllConversationCaches()
+		InvalidateFeedL1Cache()
+	}
+	return err
 }
 
 // ChangePassword validates the old password, updates to the new one, and clears login cache.
@@ -207,6 +217,7 @@ func (s *AuthService) ChangePassword(userID int64, oldPassword, newPassword stri
 // deletion remains a fast-path cleanup, while the database version is the
 // durable revocation source.
 func (s *AuthService) RevokeSessions(userID int64) error {
+	repository.RevokeLocalAuthUser(userID)
 	return s.userRepo.BumpSessionVersion(context.Background(), userID)
 }
 

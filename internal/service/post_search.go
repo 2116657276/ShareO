@@ -5,20 +5,27 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"net/http"
 	"os"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
 	"github.com/zhoujianlin/ShareO/internal/model"
 	"github.com/zhoujianlin/ShareO/internal/repository"
+	"golang.org/x/sync/singleflight"
 )
 
-const postSearchCandidateLimit = 200
+const (
+	postSearchCandidateLimit   = 200
+	semanticSearchCacheMaxSize = 256
+	semanticSearchCacheTTL     = 30 * time.Second
+)
 
 var ErrPostSearchUnavailable = errors.New("post search unavailable")
 var ErrAISearchBusy = errors.New("ai search capacity exceeded")
@@ -42,14 +49,31 @@ type postSearchRepository interface {
 	FindByIDs([]int64) ([]model.Post, error)
 }
 
+// postSearchMetaRepository is implemented by the production PostRepo so candidate
+// ranking/visibility filtering loads only (id, content, created_at) and defers
+// full author + image hydration to the final paginated slice.
+type postSearchMetaRepository interface {
+	SearchKeywordCandidatesContext(context.Context, string, int) ([]repository.PostSearchCandidate, error)
+	FindSearchMetaByIDs(context.Context, []int64) ([]repository.PostSearchCandidate, error)
+}
+
 type semanticPostSearcher interface {
 	Search(context.Context, string, int) ([]semanticPostCandidate, error)
+}
+
+type semanticPostCacheEntry struct {
+	results   []semanticPostCandidate
+	expiresAt time.Time
 }
 
 type httpSemanticPostSearcher struct {
 	client    *http.Client
 	aiBaseURL string
 	token     string
+
+	cacheMu sync.RWMutex
+	cache   map[string]semanticPostCacheEntry
+	sf      singleflight.Group
 }
 
 func newHTTPSemanticPostSearcher() *httpSemanticPostSearcher {
@@ -61,20 +85,80 @@ func newHTTPSemanticPostSearcher() *httpSemanticPostSearcher {
 		client:    &http.Client{Timeout: 8 * time.Second},
 		aiBaseURL: baseURL,
 		token:     os.Getenv("SHAREO_INTERNAL_TOKEN"),
+		cache:     make(map[string]semanticPostCacheEntry, 64),
 	}
 }
 
+func (s *httpSemanticPostSearcher) getCached(key string, now time.Time) ([]semanticPostCandidate, bool) {
+	s.cacheMu.RLock()
+	entry, ok := s.cache[key]
+	s.cacheMu.RUnlock()
+	if !ok || !entry.expiresAt.After(now) {
+		return nil, false
+	}
+	return entry.results, true
+}
+
+func (s *httpSemanticPostSearcher) setCached(key string, results []semanticPostCandidate, now time.Time) {
+	s.cacheMu.Lock()
+	if len(s.cache) >= semanticSearchCacheMaxSize {
+		for k, v := range s.cache {
+			if !v.expiresAt.After(now) {
+				delete(s.cache, k)
+			}
+		}
+		if len(s.cache) >= semanticSearchCacheMaxSize {
+			s.cache = make(map[string]semanticPostCacheEntry, 64)
+		}
+	}
+	s.cache[key] = semanticPostCacheEntry{results: results, expiresAt: now.Add(semanticSearchCacheTTL)}
+	s.cacheMu.Unlock()
+}
+
+// Search checks the bounded result cache and singleflight BEFORE acquiring the
+// 4-concurrency AI search gate so identical concurrent/repeated queries do not
+// waste AI slots.
 func (s *httpSemanticPostSearcher) Search(ctx context.Context, query string, limit int) ([]semanticPostCandidate, error) {
+	cacheKey := fmt.Sprintf("%s|%d", strings.TrimSpace(strings.ToLower(query)), limit)
+	if cached, ok := s.getCached(cacheKey, time.Now()); ok {
+		return cached, nil
+	}
+
+	ch := s.sf.DoChan(cacheKey, func() (any, error) {
+		if cached, ok := s.getCached(cacheKey, time.Now()); ok {
+			return cached, nil
+		}
+		results, err := s.fetchRemote(context.WithoutCancel(ctx), query, limit)
+		if err != nil {
+			return nil, err
+		}
+		s.setCached(cacheKey, results, time.Now())
+		return results, nil
+	})
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case res := <-ch:
+		if res.Err != nil {
+			return nil, res.Err
+		}
+		return res.Val.([]semanticPostCandidate), nil
+	}
+}
+
+func (s *httpSemanticPostSearcher) fetchRemote(ctx context.Context, query string, limit int) ([]semanticPostCandidate, error) {
 	release, ok := TryAcquireAISearchSlot()
 	if !ok {
 		return nil, ErrAISearchBusy
 	}
 	defer release()
+	reqCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
 	body, err := json.Marshal(map[string]any{"query": query, "limit": limit})
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.aiBaseURL+"/v1/search/posts", bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, s.aiBaseURL+"/v1/search/posts", bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
@@ -115,34 +199,67 @@ func newHybridPostSearch(repo postSearchRepository) *hybridPostSearch {
 	}
 }
 
-type rankedPost struct {
-	post  model.Post
-	score float64
+type rankedCandidate struct {
+	postID    int64
+	createdAt time.Time
+	score     float64
+	fullPost  *model.Post // set only in fallback path when meta repo is unavailable
 }
 
 func (s *hybridPostSearch) Search(ctx context.Context, query string, page, pageSize int) ([]model.Post, int64, error) {
-	keyword, keywordErr := s.repo.SearchKeywordCandidates(query, postSearchCandidateLimit)
-	semantic, semanticErr := s.semantic.Search(ctx, query, postSearchCandidateLimit)
+	// Concurrent independent recall: failure of one branch must NOT cancel the other.
+	var (
+		keyword     []repository.PostSearchCandidate
+		keywordErr  error
+		semantic    []semanticPostCandidate
+		semanticErr error
+		wg          sync.WaitGroup
+	)
+	metaRepo, hasMetaRepo := s.repo.(postSearchMetaRepository)
+
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		if hasMetaRepo {
+			keyword, keywordErr = metaRepo.SearchKeywordCandidatesContext(ctx, query, postSearchCandidateLimit)
+		} else {
+			keyword, keywordErr = s.repo.SearchKeywordCandidates(query, postSearchCandidateLimit)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		semantic, semanticErr = s.semantic.Search(ctx, query, postSearchCandidateLimit)
+	}()
+	wg.Wait()
+
 	if keywordErr != nil && semanticErr != nil {
 		return nil, 0, ErrPostSearchUnavailable
 	}
 
+	// Hoist query normalization and n-gram counting outside candidate loops.
+	normalizedQuery := normalizeSearchText(query)
+	queryCount, queryTermLen := countSearchNgrams(normalizedQuery)
+
 	keywordRanks := make(map[int64]int, len(keyword))
 	semanticRanks := make(map[int64]int, len(semantic))
+	keywordByID := make(map[int64]repository.PostSearchCandidate, len(keyword))
 	ids := make([]int64, 0, len(keyword)+len(semantic))
 	seen := make(map[int64]struct{}, len(keyword)+len(semantic))
+
 	for index, item := range keyword {
-		if item.PostID <= 0 || !keywordCandidateAccepted(query, item.Content) {
+		if item.PostID <= 0 || !keywordCandidateAcceptedPrepared(normalizedQuery, queryCount, queryTermLen, item.Content) {
 			continue
 		}
 		if _, ok := keywordRanks[item.PostID]; !ok {
 			keywordRanks[item.PostID] = index + 1
+			keywordByID[item.PostID] = item
 		}
 		if _, ok := seen[item.PostID]; !ok {
 			seen[item.PostID] = struct{}{}
 			ids = append(ids, item.PostID)
 		}
 	}
+	semanticOnlyIDs := make([]int64, 0, len(semantic))
 	for index, item := range semantic {
 		if item.PostID <= 0 || item.Score < s.semanticThreshold {
 			continue
@@ -153,36 +270,66 @@ func (s *hybridPostSearch) Search(ctx context.Context, query string, page, pageS
 		if _, ok := seen[item.PostID]; !ok {
 			seen[item.PostID] = struct{}{}
 			ids = append(ids, item.PostID)
+			semanticOnlyIDs = append(semanticOnlyIDs, item.PostID)
 		}
 	}
-	posts, err := s.repo.FindByIDs(ids)
-	if err != nil {
-		return nil, 0, err
+
+	if len(ids) == 0 {
+		return []model.Post{}, 0, nil
 	}
-	ranked := make([]rankedPost, 0, len(posts))
-	for _, post := range posts {
-		semanticScore := rankScore(semanticRanks[post.ID])
-		keywordScore := rankScore(keywordRanks[post.ID])
-		overlap := lexicalOverlap(query, post.Content)
-		exact := 0.0
-		normalizedQuery := normalizeSearchText(query)
-		if normalizedQuery != "" && strings.Contains(normalizeSearchText(post.Content), normalizedQuery) {
-			exact = 1
+
+	var ranked []rankedCandidate
+	if hasMetaRepo {
+		// Two-stage hydration: verify visibility & score using lightweight (id, content, created_at).
+		candidates := make([]repository.PostSearchCandidate, 0, len(ids))
+		for _, id := range ids {
+			if kw, ok := keywordByID[id]; ok {
+				candidates = append(candidates, kw)
+			}
 		}
-		ranked = append(ranked, rankedPost{
-			post:  post,
-			score: 0.60*semanticScore + 0.20*keywordScore + 0.15*overlap + 0.05*exact,
-		})
+		if len(semanticOnlyIDs) > 0 {
+			metaRows, err := metaRepo.FindSearchMetaByIDs(ctx, semanticOnlyIDs)
+			if err != nil {
+				return nil, 0, err
+			}
+			candidates = append(candidates, metaRows...)
+		}
+		ranked = make([]rankedCandidate, 0, len(candidates))
+		for _, cand := range candidates {
+			ranked = append(ranked, rankedCandidate{
+				postID:    cand.PostID,
+				createdAt: cand.CreatedAt,
+				score:     scoreHybridCandidate(normalizedQuery, queryCount, queryTermLen, cand.Content, semanticRanks[cand.PostID], keywordRanks[cand.PostID]),
+			})
+		}
+	} else {
+		// Compatibility fallback for lightweight test repositories.
+		posts, err := s.repo.FindByIDs(ids)
+		if err != nil {
+			return nil, 0, err
+		}
+		ranked = make([]rankedCandidate, 0, len(posts))
+		for i := range posts {
+			p := posts[i]
+			ranked = append(ranked, rankedCandidate{
+				postID:    p.ID,
+				createdAt: p.CreatedAt,
+				score:     scoreHybridCandidate(normalizedQuery, queryCount, queryTermLen, p.Content, semanticRanks[p.ID], keywordRanks[p.ID]),
+				fullPost:  &p,
+			})
+		}
 	}
+
 	sort.SliceStable(ranked, func(i, j int) bool {
 		if math.Abs(ranked[i].score-ranked[j].score) > 1e-12 {
 			return ranked[i].score > ranked[j].score
 		}
-		if !ranked[i].post.CreatedAt.Equal(ranked[j].post.CreatedAt) {
-			return ranked[i].post.CreatedAt.After(ranked[j].post.CreatedAt)
+		if !ranked[i].createdAt.Equal(ranked[j].createdAt) {
+			return ranked[i].createdAt.After(ranked[j].createdAt)
 		}
-		return ranked[i].post.ID > ranked[j].post.ID
+		return ranked[i].postID > ranked[j].postID
 	})
+
 	total := int64(len(ranked))
 	if page <= 0 {
 		page = 1
@@ -195,21 +342,53 @@ func (s *hybridPostSearch) Search(ctx context.Context, query string, page, pageS
 		return []model.Post{}, total, nil
 	}
 	end := min(start+pageSize, len(ranked))
-	result := make([]model.Post, 0, end-start)
-	for _, item := range ranked[start:end] {
-		result = append(result, item.post)
+	pageSlice := ranked[start:end]
+
+	if !hasMetaRepo {
+		result := make([]model.Post, 0, len(pageSlice))
+		for _, item := range pageSlice {
+			result = append(result, *item.fullPost)
+		}
+		return result, total, nil
 	}
-	return result, total, nil
+
+	// Stage 2: hydrate full posts (authors + images) ONLY for the final page slice.
+	pageIDs := make([]int64, 0, len(pageSlice))
+	for _, item := range pageSlice {
+		pageIDs = append(pageIDs, item.postID)
+	}
+	posts, err := s.repo.FindByIDs(pageIDs)
+	if err != nil {
+		return nil, 0, err
+	}
+	return posts, total, nil
+}
+
+func scoreHybridCandidate(normalizedQuery string, queryCount map[string]int, queryTermLen int, content string, semanticRank, keywordRank int) float64 {
+	semanticScore := rankScore(semanticRank)
+	keywordScore := rankScore(keywordRank)
+	normalizedContent := normalizeSearchText(content)
+	overlap := lexicalOverlapPrepared(queryCount, queryTermLen, normalizedContent)
+	exact := 0.0
+	if normalizedQuery != "" && strings.Contains(normalizedContent, normalizedQuery) {
+		exact = 1
+	}
+	return 0.60*semanticScore + 0.20*keywordScore + 0.15*overlap + 0.05*exact
 }
 
 func keywordCandidateAccepted(query, content string) bool {
 	normalizedQuery := normalizeSearchText(query)
+	queryCount, queryTermLen := countSearchNgrams(normalizedQuery)
+	return keywordCandidateAcceptedPrepared(normalizedQuery, queryCount, queryTermLen, content)
+}
+
+func keywordCandidateAcceptedPrepared(normalizedQuery string, queryCount map[string]int, queryTermLen int, content string) bool {
 	normalizedContent := normalizeSearchText(content)
 	if normalizedQuery == "" || normalizedContent == "" {
 		return false
 	}
 	return strings.Contains(normalizedContent, normalizedQuery) ||
-		lexicalOverlap(normalizedQuery, normalizedContent) >= minKeywordLexicalOverlap
+		lexicalOverlapPrepared(queryCount, queryTermLen, normalizedContent) >= minKeywordLexicalOverlap
 }
 
 func rankScore(rank int) float64 {
@@ -229,8 +408,8 @@ func normalizeSearchText(value string) string {
 	return builder.String()
 }
 
-func searchNgrams(value string) []string {
-	runes := []rune(normalizeSearchText(value))
+func searchNgramsNormalized(normalized string) []string {
+	runes := []rune(normalized)
 	if len(runes) == 0 {
 		return nil
 	}
@@ -244,23 +423,34 @@ func searchNgrams(value string) []string {
 	return result
 }
 
-func lexicalOverlap(query, content string) float64 {
-	queryTerms := searchNgrams(query)
-	contentTerms := searchNgrams(content)
-	if len(queryTerms) == 0 || len(contentTerms) == 0 {
+func countSearchNgrams(normalized string) (map[string]int, int) {
+	terms := searchNgramsNormalized(normalized)
+	if len(terms) == 0 {
+		return nil, 0
+	}
+	counts := make(map[string]int, len(terms))
+	for _, term := range terms {
+		counts[term]++
+	}
+	return counts, len(terms)
+}
+
+func lexicalOverlapPrepared(queryCount map[string]int, queryTermLen int, normalizedContent string) float64 {
+	if queryTermLen == 0 {
 		return 0
 	}
-	queryCount := make(map[string]int, len(queryTerms))
-	contentCount := make(map[string]int, len(contentTerms))
-	for _, term := range queryTerms {
-		queryCount[term]++
-	}
-	for _, term := range contentTerms {
-		contentCount[term]++
+	contentCount, contentTermLen := countSearchNgrams(normalizedContent)
+	if contentTermLen == 0 {
+		return 0
 	}
 	intersection := 0
 	for term, count := range queryCount {
 		intersection += min(count, contentCount[term])
 	}
-	return 2 * float64(intersection) / float64(len(queryTerms)+len(contentTerms))
+	return 2 * float64(intersection) / float64(queryTermLen+contentTermLen)
+}
+
+func lexicalOverlap(query, content string) float64 {
+	queryCount, queryTermLen := countSearchNgrams(normalizeSearchText(query))
+	return lexicalOverlapPrepared(queryCount, queryTermLen, normalizeSearchText(content))
 }

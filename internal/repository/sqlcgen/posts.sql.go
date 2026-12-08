@@ -11,23 +11,23 @@ import (
 
 const isApprovedImage = `-- name: IsApprovedImage :one
 SELECT COALESCE(EXISTS (
-    SELECT 1 FROM post_images AS image
-    JOIN posts AS post ON post.id = image.post_id
-    WHERE image.image_url = $1 AND post.status = 'approved' AND post.is_deleted = 0
-) OR EXISTS (
     SELECT 1 FROM upload_artifacts AS artifact
     JOIN posts AS post ON post.id = artifact.post_id
-    WHERE artifact.object_key = $2 AND post.status = 'approved' AND post.is_deleted = 0
+    WHERE artifact.object_key = $1 AND post.status = 'approved' AND post.is_deleted = 0
+) OR EXISTS (
+    SELECT 1 FROM post_images AS image
+    JOIN posts AS post ON post.id = image.post_id
+    WHERE image.image_url = $2 AND post.status = 'approved' AND post.is_deleted = 0
 ), false)::boolean AS visible
 `
 
 type IsApprovedImageParams struct {
-	ImageUrl  string
 	ObjectKey string
+	ImageUrl  string
 }
 
 func (q *Queries) IsApprovedImage(ctx context.Context, arg IsApprovedImageParams) (bool, error) {
-	row := q.db.QueryRow(ctx, isApprovedImage, arg.ImageUrl, arg.ObjectKey)
+	row := q.db.QueryRow(ctx, isApprovedImage, arg.ObjectKey, arg.ImageUrl)
 	var visible bool
 	err := row.Scan(&visible)
 	return visible, err

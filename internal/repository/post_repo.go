@@ -65,6 +65,10 @@ func escapeLikePattern(q string) string {
 }
 
 func (r *PostRepo) SearchKeywordCandidates(query string, limit int) ([]PostSearchCandidate, error) {
+	return r.SearchKeywordCandidatesContext(context.Background(), query, limit)
+}
+
+func (r *PostRepo) SearchKeywordCandidatesContext(ctx context.Context, query string, limit int) ([]PostSearchCandidate, error) {
 	query = strings.TrimSpace(query)
 	if query == "" {
 		return nil, nil
@@ -72,10 +76,22 @@ func (r *PostRepo) SearchKeywordCandidates(query string, limit int) ([]PostSearc
 	if limit < 1 || limit > 200 {
 		limit = 200
 	}
-	return selectRows[PostSearchCandidate](context.Background(), DB, `
+	return selectRows[PostSearchCandidate](ctx, DB, `
         SELECT id AS post_id, content, created_at, 0::double precision AS score FROM posts
         WHERE status = 'approved' AND is_deleted = 0 AND content LIKE $1 ESCAPE '\'
         ORDER BY created_at DESC, id DESC LIMIT $2`, "%"+escapeLikePattern(query)+"%", limit)
+}
+
+// FindSearchMetaByIDs loads only the minimal columns required for visibility
+// filtering, hybrid ranking, and pagination before hydrating the final page.
+func (r *PostRepo) FindSearchMetaByIDs(ctx context.Context, ids []int64) ([]PostSearchCandidate, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	return selectRows[PostSearchCandidate](ctx, DB, `
+        SELECT id AS post_id, content, created_at, 0::double precision AS score
+        FROM posts
+        WHERE id = ANY($1::bigint[]) AND status = 'approved' AND is_deleted = 0`, ids)
 }
 
 func (r *PostRepo) SearchApprovedPosts(query string, limit int) ([]IndexPayload, error) {
@@ -330,6 +346,24 @@ func (r *PostRepo) Feed(q FeedQuery) ([]model.Post, int64, error) {
 	if q.Status == "" {
 		q.Status = model.StatusApproved
 	}
+	offset := (q.Page - 1) * q.PageSize
+	// Public feed fast path uses literal status = 'approved' AND is_deleted = 0
+	// so PostgreSQL can use the partial expression index idx_posts_approved_hot_score.
+	if q.Status == model.StatusApproved && q.UserID == nil {
+		const pubFilter = " FROM posts WHERE status = 'approved' AND is_deleted = 0"
+		var total int64
+		if err := DB.QueryRow(ctx, "SELECT count(*)"+pubFilter).Scan(&total); err != nil {
+			return nil, 0, err
+		}
+		order := "created_at DESC"
+		if q.Sort == model.SortHot {
+			order = "(like_count * 3 + comment_count * 2 + view_count) DESC, created_at DESC"
+		}
+		posts, err := postsWithDetails(ctx, DB, "SELECT *"+pubFilter+" ORDER BY "+order+" LIMIT $1 OFFSET $2",
+			q.PageSize, offset)
+		return posts, total, err
+	}
+
 	const filter = " FROM posts WHERE status = $1 AND is_deleted = 0 AND ($2::bigint IS NULL OR user_id = $2)"
 	var total int64
 	if err := DB.QueryRow(ctx, "SELECT count(*)"+filter, q.Status, q.UserID).Scan(&total); err != nil {
@@ -340,7 +374,7 @@ func (r *PostRepo) Feed(q FeedQuery) ([]model.Post, int64, error) {
 		order = "(like_count * 3 + comment_count * 2 + view_count) DESC, created_at DESC"
 	}
 	posts, err := postsWithDetails(ctx, DB, "SELECT *"+filter+" ORDER BY "+order+" LIMIT $3 OFFSET $4",
-		q.Status, q.UserID, q.PageSize, (q.Page-1)*q.PageSize)
+		q.Status, q.UserID, q.PageSize, offset)
 	return posts, total, err
 }
 
@@ -365,6 +399,31 @@ func (r *PostRepo) IncrementView(id int64) {
 	if _, err := DB.Exec(context.Background(), "UPDATE posts SET view_count = view_count + 1 WHERE id = $1", id); err != nil {
 		slog.Warn("failed to increment post view count", "post_id", id, "err", err)
 	}
+}
+
+// BatchIncrementViews applies aggregated view count deltas in one set-based UPDATE
+// without modifying updated_at (guarded by the conditional trg_posts_updated_at trigger).
+func (r *PostRepo) BatchIncrementViews(ctx context.Context, deltas map[int64]int32) error {
+	if DB == nil || len(deltas) == 0 {
+		return nil
+	}
+	ids := make([]int64, 0, len(deltas))
+	counts := make([]int32, 0, len(deltas))
+	for id, delta := range deltas {
+		if id > 0 && delta > 0 {
+			ids = append(ids, id)
+			counts = append(counts, delta)
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	_, err := DB.Exec(ctx, `
+        UPDATE posts AS p
+        SET view_count = p.view_count + v.delta
+        FROM unnest($1::bigint[], $2::integer[]) AS v(id, delta)
+        WHERE p.id = v.id`, ids, counts)
+	return err
 }
 
 func (r *PostRepo) UpdateStatus(id int64, status, comment string, reviewerID int64) error {

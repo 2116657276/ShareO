@@ -96,7 +96,10 @@ SQL
     -f "$PROJECT_DIR/migrations/postgres/003_session_version.sql" \
     -f "$PROJECT_DIR/migrations/postgres/004_upload_artifacts.sql" \
     -f "$PROJECT_DIR/migrations/postgres/005_image_embedding_backends.sql" \
-    -f "$PROJECT_DIR/migrations/postgres/006_r2_usage.sql"
+    -f "$PROJECT_DIR/migrations/postgres/006_r2_usage.sql" \
+    -f "$PROJECT_DIR/migrations/postgres/007_text_chunk_fingerprints.sql" \
+    -f "$PROJECT_DIR/migrations/postgres/008_stage1_upload_and_image_indexes.sql" \
+    -f "$PROJECT_DIR/migrations/postgres/009_stage2_chat_and_hot_indexes.sql"
 
 "${admin_env[@]}" psql "${admin_args[@]}" --dbname "$PG_DATABASE" --quiet --set=ON_ERROR_STOP=1 \
     -v db_name="$PG_DATABASE" -v app_role="$APP_ROLE" -v ai_role="$AI_ROLE" <<'SQL' >/dev/null

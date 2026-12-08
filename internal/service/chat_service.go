@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
 	"sort"
 	"strings"
 	"time"
@@ -96,19 +97,41 @@ type MessageHub interface {
 	DisconnectUser(int64)
 }
 
+type OnlineEpochHub interface {
+	OnlineEpoch() uint64
+}
+
 type ChatService struct {
-	repo     ChatRepository
-	presence PresenceStore
-	hub      MessageHub
-	aiBridge *AIBridge
+	repo               ChatRepository
+	presence           PresenceStore
+	hub                MessageHub
+	aiBridge           *AIBridge
+	convCache          *conversationListCache
+	singleNodePresence bool
+}
+
+func multiNodePresenceEnabled() bool {
+	v := strings.TrimSpace(os.Getenv("SHAREO_MULTI_NODE_PRESENCE"))
+	return strings.EqualFold(v, "true") || v == "1"
 }
 
 func NewChatService(repo ChatRepository, presence PresenceStore, hub MessageHub, bridges ...*AIBridge) *ChatService {
-	service := &ChatService{repo: repo, presence: presence, hub: hub}
-	if len(bridges) > 0 {
-		service.aiBridge = bridges[0]
+	cache := newConversationListCache(defaultConvCacheMaxUsers, defaultConvCacheMaxBytes)
+	registerConversationCache(cache)
+	_, hubHasEpoch := hub.(OnlineEpochHub)
+	_, isRedisPresence := presence.(*repository.RedisPresenceStore)
+	singleNode := !multiNodePresenceEnabled() && hubHasEpoch && (presence == nil || isRedisPresence)
+	svc := &ChatService{
+		repo:               repo,
+		presence:           presence,
+		hub:                hub,
+		convCache:          cache,
+		singleNodePresence: singleNode,
 	}
-	return service
+	if len(bridges) > 0 {
+		svc.aiBridge = bridges[0]
+	}
+	return svc
 }
 
 func chatError(kind error, message string) error { return fmt.Errorf("%w: %s", kind, message) }
@@ -123,7 +146,11 @@ func (s *ChatService) EnsureDM(ctx context.Context, user1ID, user2ID int64) (*mo
 		}
 		return nil, err
 	}
-	return s.repo.EnsureDM(ctx, user1ID, user2ID)
+	conv, err := s.repo.EnsureDM(ctx, user1ID, user2ID)
+	if err == nil && s.convCache != nil {
+		s.convCache.InvalidateUsers(user1ID, user2ID)
+	}
+	return conv, err
 }
 
 type WsMessage struct {
@@ -150,12 +177,28 @@ func (s *ChatService) SendMessage(ctx context.Context, senderID, convID int64, c
 	if mode != model.AIModeRAG && mode != model.AIModeAgent {
 		return nil, chatError(ErrChatInvalid, "AI 模式参数无效")
 	}
-	if err := s.requireMember(ctx, convID, senderID); err != nil {
-		return nil, err
+	if convID <= 0 {
+		return nil, chatError(ErrChatInvalid, "会话 ID 无效")
 	}
 	members, err := s.repo.GetMembers(ctx, convID)
 	if err != nil {
 		return nil, err
+	}
+	if len(members) == 0 {
+		if _, err := s.conversation(ctx, convID); err != nil {
+			return nil, err
+		}
+		return nil, chatError(ErrChatForbidden, "不是该会话的成员")
+	}
+	senderIsMember := false
+	for _, member := range members {
+		if member.UserID == senderID {
+			senderIsMember = true
+			break
+		}
+	}
+	if !senderIsMember {
+		return nil, chatError(ErrChatForbidden, "不是该会话的成员")
 	}
 	message := &model.Message{ConversationID: convID, SenderID: senderID, Content: content}
 	if mode == model.AIModeAgent {
@@ -170,7 +213,8 @@ func (s *ChatService) SendMessage(ctx context.Context, senderID, convID int64, c
 		message.Meta = &meta
 	}
 	enqueueBotTask := s.aiBridge != nil && botTaskRequired(members, senderID)
-	if enqueueBotTask {
+	outboxRepo, usesOutbox := s.repo.(BotTaskOutboxRepository)
+	if enqueueBotTask && !usesOutbox {
 		if budgetRepo, ok := s.repo.(BotTaskBudgetRepository); ok {
 			pending, err := budgetRepo.CountPendingBotTasks(ctx, senderID)
 			if err != nil {
@@ -182,7 +226,6 @@ func (s *ChatService) SendMessage(ctx context.Context, senderID, convID int64, c
 		}
 	}
 	var createErr error
-	outboxRepo, usesOutbox := s.repo.(BotTaskOutboxRepository)
 	if usesOutbox && s.aiBridge != nil {
 		createErr = outboxRepo.CreateMessageWithBotTask(ctx, message, enqueueBotTask)
 	} else {
@@ -197,6 +240,9 @@ func (s *ChatService) SendMessage(ctx context.Context, senderID, convID int64, c
 	memberIDs := make([]int64, 0, len(members))
 	for _, member := range members {
 		memberIDs = append(memberIDs, member.UserID)
+	}
+	if s.convCache != nil {
+		s.convCache.InvalidateUsers(memberIDs...)
 	}
 	s.hub.SendToUsers(memberIDs, WsMessage{Type: "new_message", Data: WsMessageData{Message: ToPublicMessage(message)}})
 	senderIsBot := false
@@ -240,14 +286,35 @@ func (s *ChatService) MarkRead(ctx context.Context, convID, userID, messageID in
 	if messageID <= 0 {
 		return chatError(ErrChatInvalid, "消息 ID 无效")
 	}
-	if err := s.requireMember(ctx, convID, userID); err != nil {
+	members, err := s.repo.GetMembers(ctx, convID)
+	if err != nil {
 		return err
+	}
+	if len(members) == 0 {
+		if _, err := s.conversation(ctx, convID); err != nil {
+			return err
+		}
+		return chatError(ErrChatForbidden, "不是该会话的成员")
+	}
+	isMember := false
+	memberIDs := make([]int64, 0, len(members))
+	for _, member := range members {
+		memberIDs = append(memberIDs, member.UserID)
+		if member.UserID == userID {
+			isMember = true
+		}
+	}
+	if !isMember {
+		return chatError(ErrChatForbidden, "不是该会话的成员")
 	}
 	if err := s.repo.UpdateReadMarker(ctx, convID, userID, messageID); err != nil {
 		if errors.Is(err, repository.ErrNotFound) {
 			return chatError(ErrChatNotFound, "消息不存在")
 		}
 		return err
+	}
+	if s.convCache != nil {
+		s.convCache.InvalidateUsers(memberIDs...)
 	}
 	return nil
 }
@@ -372,24 +439,65 @@ func (s *ChatService) buildConversationPreviews(ctx context.Context, userID int6
 	for i := range result {
 		result[i].Online = peerOnline(result[i].Members, userID, onlineByUser)
 	}
-	followedAt, err := s.repo.GetFollowedAt(ctx, userID, peerIDs)
-	if err != nil {
-		return nil, err
-	}
-	for i := range result {
-		for _, member := range result[i].Members {
-			if member.UserID == userID {
-				continue
-			}
-			if timestamp, ok := followedAt[member.UserID]; ok {
-				followed := timestamp
-				result[i].FollowedAt = &followed
-			}
+	allHaveFollowedAt := len(previews) > 0
+	for i, preview := range previews {
+		if !preview.HasFollowedAt {
+			allHaveFollowedAt = false
 			break
+		}
+		result[i].FollowedAt = preview.FollowedAt
+	}
+	if !allHaveFollowedAt {
+		followedAt, err := s.repo.GetFollowedAt(ctx, userID, peerIDs)
+		if err != nil {
+			return nil, err
+		}
+		for i := range result {
+			for _, member := range result[i].Members {
+				if member.UserID == userID {
+					continue
+				}
+				if timestamp, ok := followedAt[member.UserID]; ok {
+					followed := timestamp
+					result[i].FollowedAt = &followed
+				}
+				break
+			}
 		}
 	}
 	sortConversationPreviews(result)
 	return result, nil
+}
+
+// ListConversationsEncoded returns pre-serialized JSON and optional pre-compressed
+// Gzip bytes for the user's conversation list, hitting the bounded L1 cache when
+// single-node OnlineEpoch matches.
+func (s *ChatService) ListConversationsEncoded(ctx context.Context, userID int64) (jsonBytes, gzipBytes []byte, err error) {
+	epochHub, hasEpoch := s.hub.(OnlineEpochHub)
+	canCache := s.convCache != nil && hasEpoch && s.singleNodePresence
+	var (
+		epoch    uint64
+		cacheGen uint64
+	)
+	if canCache {
+		epoch = epochHub.OnlineEpoch()
+		if j, gz, ok := s.convCache.Get(userID, epoch); ok {
+			return j, gz, nil
+		}
+		cacheGen = s.convCache.Generation()
+	}
+	conversations, err := s.ListConversations(ctx, userID)
+	if err != nil {
+		return nil, nil, err
+	}
+	jsonBytes, gzipBytes, err = encodeConversationResponse(conversations)
+	if err != nil {
+		return nil, nil, err
+	}
+	if canCache && epochHub.OnlineEpoch() == epoch {
+		s.convCache.SetIfUnchanged(cacheGen, userID, epoch, jsonBytes, gzipBytes)
+	}
+	return jsonBytes, gzipBytes, nil
 }
 
 func sortConversationPreviews(items []ConversationWithMeta) {
@@ -461,7 +569,7 @@ func (s *ChatService) onlineStatus(ctx context.Context, userIDs []int64) map[int
 		}
 		pending = append(pending, userID)
 	}
-	if len(pending) == 0 {
+	if len(pending) == 0 || s.singleNodePresence || s.presence == nil {
 		return online
 	}
 	fromRedis, err := s.presence.IsOnlineMany(ctx, pending)
@@ -663,6 +771,9 @@ func (s *ChatService) ReplyAsBot(
 	memberIDs := make([]int64, 0, len(members))
 	for _, member := range members {
 		memberIDs = append(memberIDs, member.UserID)
+	}
+	if s.convCache != nil {
+		s.convCache.InvalidateUsers(memberIDs...)
 	}
 	s.hub.SendToUsers(memberIDs, WsMessage{Type: "new_message", Data: WsMessageData{Message: ToPublicMessage(message)}})
 	return message, nil

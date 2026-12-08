@@ -124,6 +124,29 @@ func TestThumbSizeConstants(t *testing.T) {
 	if MediumSize != 1200 {
 		t.Errorf("MediumSize = %d, want 1200", MediumSize)
 	}
+	if MediumJPEGQuality != 80 {
+		t.Errorf("MediumJPEGQuality = %d, want 80", MediumJPEGQuality)
+	}
+	if ThumbJPEGQuality != 72 {
+		t.Errorf("ThumbJPEGQuality = %d, want 72", ThumbJPEGQuality)
+	}
+}
+
+func TestSquareCropZeroCopyNRGBA(t *testing.T) {
+	img := image.NewNRGBA(image.Rect(0, 0, 200, 100))
+	cropped := squareCrop(img, 200, 100)
+	nrgba, ok := cropped.(*image.NRGBA)
+	if !ok {
+		t.Fatalf("expected zero-copy *image.NRGBA, got %T", cropped)
+	}
+	if nrgba.Bounds() != image.Rect(0, 0, 100, 100) {
+		t.Fatalf("bounds = %v, want (0,0)-(100,100)", nrgba.Bounds())
+	}
+	// Mutating original center pixel must reflect in zero-copy cropped view.
+	img.SetNRGBA(50, 0, color.NRGBA{R: 12, G: 34, B: 56, A: 255})
+	if got := nrgba.NRGBAAt(0, 0); got != (color.NRGBA{R: 12, G: 34, B: 56, A: 255}) {
+		t.Fatalf("cropped pixel = %v, expected zero-copy shared backing slice", got)
+	}
 }
 
 func TestValidateImageConfigBoundsPixelBudget(t *testing.T) {

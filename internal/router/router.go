@@ -3,8 +3,10 @@ package router
 import (
 	"context"
 	"html/template"
+	"io/fs"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -16,6 +18,7 @@ import (
 	"github.com/zhoujianlin/ShareO/internal/repository"
 	"github.com/zhoujianlin/ShareO/internal/service"
 	"github.com/zhoujianlin/ShareO/internal/ws"
+	"github.com/zhoujianlin/ShareO/web"
 )
 
 func SetupRouter(trustedOrigins ...string) chi.Router {
@@ -24,18 +27,19 @@ func SetupRouter(trustedOrigins ...string) chi.Router {
 }
 
 func SetupRouterWithLifecycle(ctx context.Context, mode string, templates *template.Template, trustedOrigins ...string) (http.Handler, func()) {
-	router, shutdown := setup(ctx, mode, templates, trustedOrigins)
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if redirectTrailingSlash(router, w, r) {
-			return
-		}
-		router.ServeHTTP(w, r)
-	}), shutdown
+	return setup(ctx, mode, templates, trustedOrigins)
+}
+
+func shouldLogAccess(mode string) bool {
+	if v := strings.TrimSpace(os.Getenv("SHAREO_DISABLE_ACCESS_LOG")); v != "" {
+		return !strings.EqualFold(v, "true") && v != "1"
+	}
+	return mode != "release"
 }
 
 func setup(ctx context.Context, mode string, templates *template.Template, trustedOrigins []string) (chi.Router, func()) {
 	r := chi.NewRouter()
-	if os.Getenv("SHAREO_DISABLE_ACCESS_LOG") != "true" {
+	if shouldLogAccess(mode) {
 		r.Use(chimiddleware.Logger)
 	}
 	r.Use(chimiddleware.Recoverer)
@@ -44,9 +48,19 @@ func setup(ctx context.Context, mode string, templates *template.Template, trust
 	if templates != nil {
 		r.Use(handler.WithTemplates(templates))
 	}
-	r.NotFound(notFound)
+	r.NotFound(func(w http.ResponseWriter, req *http.Request) {
+		if redirectTrailingSlash(r, w, req) {
+			return
+		}
+		notFound(w, req)
+	})
 	r.MethodNotAllowed(notFound)
-	static := staticFiles(http.Dir("web/static"))
+	var static http.HandlerFunc
+	if subFS, err := fs.Sub(web.Assets, "static"); err == nil {
+		static = embeddedStaticFiles(subFS)
+	} else {
+		static = staticFiles(http.Dir("web/static"))
+	}
 	r.Get("/static/*", static)
 	r.Head("/static/*", static)
 	r.Get("/healthz", func(w http.ResponseWriter, _ *http.Request) {

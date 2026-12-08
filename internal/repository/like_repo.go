@@ -57,10 +57,14 @@ func (r *LikeRepo) Toggle(userID, postID int64) (bool, error) {
 			return err
 		}
 
+		delta := -1
+		if state.Liked {
+			delta = 1
+		}
 		if _, err := tx.Exec(ctx, `
 			UPDATE posts
-			SET like_count = (SELECT count(*) FROM likes WHERE post_id = $1)
-			WHERE id = $1`, postID); err != nil {
+			SET like_count = GREATEST(0, like_count + $2)
+			WHERE id = $1`, postID, delta); err != nil {
 			return err
 		}
 		liked = state.Liked

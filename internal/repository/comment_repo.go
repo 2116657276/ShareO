@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"slices"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -124,11 +125,7 @@ func (r *CommentRepo) Create(comment *model.Comment) error {
 		tag, err := tx.Exec(
 			ctx,
 			`UPDATE posts
-			 SET comment_count = (
-			     SELECT COUNT(*)
-			     FROM comments
-			     WHERE post_id = $1 AND is_deleted = 0
-			 )
+			 SET comment_count = comment_count + 1
 			 WHERE id = $1`,
 			comment.PostID,
 		)
@@ -471,50 +468,25 @@ func (r *CommentRepo) SoftDelete(id, userID int64) error {
 			return ErrNotFound
 		}
 
-		postRows, err := selectRows[commentPostRow](
-			ctx,
-			tx,
-			`WITH RECURSIVE descendants AS (
-			     SELECT c.id, c.post_id, ARRAY[c.id] AS visited
-			     FROM comments AS c
-			     WHERE c.parent_id = $1
-			     UNION ALL
-			     SELECT c.id, c.post_id, d.visited || c.id
-			     FROM comments AS c
-			     JOIN descendants AS d ON c.parent_id = d.id
-			     WHERE NOT c.id = ANY(d.visited)
-			 )
-			 SELECT DISTINCT post_id
-			 FROM (
-			     SELECT $2::bigint AS post_id
-			     UNION ALL
-			     SELECT post_id FROM descendants
-			 ) AS affected`,
-			id,
-			comment.PostID,
-		)
-		if err != nil {
-			return err
-		}
-		affectedPostIDs := make([]int64, 0, len(postRows))
-		for _, row := range postRows {
-			affectedPostIDs = append(affectedPostIDs, row.PostID)
-		}
-
 		tag, err := tx.Exec(
 			ctx,
 			`UPDATE comments
 			 SET is_deleted = 1
-			 WHERE id = $1 AND user_id = $2`,
+			 WHERE id = $1 AND user_id = $2 AND is_deleted = 0`,
 			id,
 			userID,
 		)
-		if err := requireAffected(tag, err); err != nil {
+		if err != nil {
 			return err
 		}
+		deletedByPost := make(map[int64]int, 1)
+		if tag.RowsAffected() > 0 {
+			deletedByPost[comment.PostID] += int(tag.RowsAffected())
+		}
 
-		_, err = tx.Exec(
+		descRows, err := selectRows[commentPostRow](
 			ctx,
+			tx,
 			`WITH RECURSIVE descendants AS (
 			     SELECT c.id, ARRAY[c.id] AS visited
 			     FROM comments AS c
@@ -527,24 +499,41 @@ func (r *CommentRepo) SoftDelete(id, userID int64) error {
 			 )
 			 UPDATE comments AS c
 			 SET is_deleted = 1
-			 WHERE c.id IN (SELECT id FROM descendants)`,
+			 WHERE c.id IN (SELECT id FROM descendants) AND c.is_deleted = 0
+			 RETURNING c.post_id`,
 			id,
 		)
 		if err != nil {
 			return err
 		}
+		for _, row := range descRows {
+			deletedByPost[row.PostID]++
+		}
 
-		tag, err = tx.Exec(
-			ctx,
-			`UPDATE posts
-			 SET comment_count = (
-			     SELECT COUNT(*)
-			     FROM comments AS c
-			     WHERE c.post_id = posts.id AND c.is_deleted = 0
-			 )
-			 WHERE id = ANY($1)`,
-			affectedPostIDs,
-		)
-		return requireAffected(tag, err)
+		if len(deletedByPost) == 0 {
+			return nil
+		}
+		postIDs := make([]int64, 0, len(deletedByPost))
+		for postID, delta := range deletedByPost {
+			if delta > 0 {
+				postIDs = append(postIDs, postID)
+			}
+		}
+		slices.Sort(postIDs)
+		for _, postID := range postIDs {
+			delta := deletedByPost[postID]
+			tag, err = tx.Exec(
+				ctx,
+				`UPDATE posts
+				 SET comment_count = GREATEST(0, comment_count - $2)
+				 WHERE id = $1`,
+				postID,
+				delta,
+			)
+			if err := requireAffected(tag, err); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 }

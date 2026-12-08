@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/redis/go-redis/v9"
 	"github.com/zhoujianlin/ShareO/internal/pkg/jwt"
@@ -23,6 +24,8 @@ var (
 
 var loginTokenLookup func(context.Context, int64) (string, error) = repository.GetLoginToken
 var sessionVersionLookup func(context.Context, int64) (int64, error) = repository.NewUserRepo().GetSessionVersion
+var loginTokenRefresher func(context.Context, int64, time.Duration) error = repository.RefreshLoginToken
+var authNow = time.Now
 
 type requestIdentity struct {
 	userID   int64
@@ -73,6 +76,20 @@ func AuthenticateRequest(r *http.Request, refresh bool) (*jwt.Claims, string, er
 	if token == "" {
 		return nil, "", ErrMissingToken
 	}
+
+	now := authNow()
+	if entry, ok := repository.LookupAuthL1(token, now); ok {
+		if refresh && shouldRefreshLoginTTL(entry.LastRefreshedAt, now, repository.LoginCacheTTL) {
+			if err := loginTokenRefresher(r.Context(), entry.Claims.UserID, repository.LoginCacheTTL); err != nil {
+				slog.Warn("failed to refresh login TTL", "user_id", entry.Claims.UserID, "err", err)
+			} else {
+				repository.MarkAuthL1Refreshed(token, now)
+			}
+		}
+		return entry.Claims, token, nil
+	}
+
+	authGen := repository.AuthL1Generation()
 	claims, err := jwt.ParseToken(token)
 	if err != nil {
 		return nil, "", ErrInvalidToken
@@ -96,12 +113,26 @@ func AuthenticateRequest(r *http.Request, refresh bool) (*jwt.Claims, string, er
 	if currentVersion <= 0 || claims.SessionVersion != currentVersion {
 		return nil, "", ErrReplacedToken
 	}
+	var refreshedAt time.Time
 	if refresh {
-		if err := repository.RefreshLoginToken(r.Context(), claims.UserID, repository.LoginCacheTTL); err != nil {
+		if err := loginTokenRefresher(r.Context(), claims.UserID, repository.LoginCacheTTL); err != nil {
 			slog.Warn("failed to refresh login TTL", "user_id", claims.UserID, "err", err)
+		} else {
+			refreshedAt = now
 		}
 	}
+	repository.PutAuthL1IfUnchanged(authGen, token, claims, currentVersion, refreshedAt, now)
 	return claims, token, nil
+}
+
+func shouldRefreshLoginTTL(lastRefreshedAt, now time.Time, ttl time.Duration) bool {
+	if ttl <= 0 {
+		return false
+	}
+	if lastRefreshedAt.IsZero() {
+		return true
+	}
+	return now.Sub(lastRefreshedAt) >= ttl/3
 }
 
 // isWebRequest returns true if the request is a browser page visit (not an API call).

@@ -18,11 +18,14 @@ import (
 	"github.com/google/uuid"
 	"github.com/minio/minio-go/v7"
 	"golang.org/x/image/webp"
+	"golang.org/x/sync/errgroup"
 )
 
 const (
 	ThumbSize         = 300
 	MediumSize        = 1200
+	MediumJPEGQuality = 80
+	ThumbJPEGQuality  = 72
 	MaxImagePixels    = 24_000_000
 	MaxImageDimension = 12_000
 )
@@ -46,22 +49,54 @@ var (
 // ProcessAndUpload reads an image, generates thumb+medium sizes,
 // and uploads all three to MinIO. Returns URLs keyed by size.
 func ProcessAndUpload(reader io.Reader, size int64, contentType, originalName string) (*UploadResult, error) {
-	uploadSem <- struct{}{}
-	defer func() { <-uploadSem }()
-	// Read entire file into memory
-	data, err := io.ReadAll(reader)
-	if err != nil {
-		return nil, fmt.Errorf("读取文件失败: %w", err)
+	return ProcessAndUploadContext(context.Background(), reader, size, contentType, originalName)
+}
+
+// ProcessAndUploadContext reuses seekable upload files without buffering the
+// entire payload via io.ReadAll, and respects ctx cancellation on decode admission.
+func ProcessAndUploadContext(ctx context.Context, reader io.Reader, size int64, contentType, originalName string) (*UploadResult, error) {
+	select {
+	case uploadSem <- struct{}{}:
+		defer func() { <-uploadSem }()
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	}
-	if int64(len(data)) > maxSize {
-		return nil, fmt.Errorf("%w: 文件过大，最大支持 %dMB", ErrImageTooLarge, maxSize/(1024*1024))
+
+	var (
+		rs       io.ReadSeeker
+		fileSize int64
+	)
+	if seekable, ok := reader.(io.ReadSeeker); ok && size > 0 {
+		if size > maxSize {
+			return nil, fmt.Errorf("%w: 文件过大，最大支持 %dMB", ErrImageTooLarge, maxSize/(1024*1024))
+		}
+		if _, err := seekable.Seek(0, io.SeekStart); err != nil {
+			return nil, fmt.Errorf("定位文件失败: %w", err)
+		}
+		rs = seekable
+		fileSize = size
+	} else {
+		limited := io.LimitReader(reader, maxSize+1)
+		data, err := io.ReadAll(limited)
+		if err != nil {
+			return nil, fmt.Errorf("读取文件失败: %w", err)
+		}
+		if int64(len(data)) > maxSize {
+			return nil, fmt.Errorf("%w: 文件过大，最大支持 %dMB", ErrImageTooLarge, maxSize/(1024*1024))
+		}
+		rs = bytes.NewReader(data)
+		fileSize = int64(len(data))
 	}
-	config, err := decodeImageConfig(bytes.NewReader(data), contentType)
+
+	config, err := decodeImageConfig(rs, contentType)
 	if err != nil {
 		return nil, fmt.Errorf("%w: 图片内容无法解析", ErrInvalidImage)
 	}
 	if err := validateImageConfig(config); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrImageTooLarge, err)
+	}
+	if _, err := rs.Seek(0, io.SeekStart); err != nil {
+		return nil, fmt.Errorf("重置文件偏移失败: %w", err)
 	}
 
 	_ = originalName
@@ -69,75 +104,130 @@ func ProcessAndUpload(reader io.Reader, size int64, contentType, originalName st
 	datePrefix := time.Now().Format("2006/01/02")
 	id := uuid.New().String()
 
-	// Upload original
 	origName := fmt.Sprintf("posts/original/%s/%s%s", datePrefix, id, ext)
-	info, err := Client.PutObject(context.Background(), bucketName, origName,
-		bytes.NewReader(data), int64(len(data)),
-		minioPutOpts(contentType))
-	if err != nil {
-		return nil, fmt.Errorf("上传原图失败: %w", err)
+	mediumName := fmt.Sprintf("posts/medium/%s/%s.jpg", datePrefix, id)
+	thumbName := fmt.Sprintf("posts/thumb/%s/%s.jpg", datePrefix, id)
+
+	// Cascading decode & resize BEFORE concurrent upload:
+	// 1. Decode original -> generate medium (<=1200px) -> immediately release original bitmap
+	// 2. Zero-copy square crop from medium -> generate thumb (300x300)
+	// This cuts peak heap from ~250MB down to ~80-100MB.
+	var (
+		mediumBuf []byte
+		thumbBuf  []byte
+	)
+	if srcImg, decErr := decodeImage(rs, contentType); decErr == nil && srcImg != nil {
+		bounds := srcImg.Bounds()
+		w, h := bounds.Dx(), bounds.Dy()
+
+		var mediumImg image.Image
+		if w <= MediumSize && h <= MediumSize {
+			mediumImg = srcImg
+		} else {
+			mediumImg = imaging.Fit(srcImg, MediumSize, MediumSize, imaging.Lanczos)
+			// Release large original decoded bitmap before encoding/thumb generation.
+			srcImg = nil
+			if encoded, encErr := encodeJPEG(mediumImg, MediumJPEGQuality); encErr == nil {
+				mediumBuf = encoded
+			}
+		}
+
+		mb := mediumImg.Bounds()
+		cropped := squareCrop(mediumImg, mb.Dx(), mb.Dy())
+		thumbImg := imaging.Fit(cropped, ThumbSize, ThumbSize, imaging.Lanczos)
+		mediumImg = nil
+		srcImg = nil
+		if encoded, encErr := encodeJPEG(thumbImg, ThumbJPEGQuality); encErr == nil {
+			thumbBuf = encoded
+		}
 	}
-	if info.Size <= 0 {
-		Client.RemoveObject(context.Background(), bucketName, origName, minioRemoveOpts())
-		return nil, fmt.Errorf("上传后文件为空，请重试")
+
+	// Reset original reader to start for upload.
+	if _, err := rs.Seek(0, io.SeekStart); err != nil {
+		return nil, fmt.Errorf("重置文件偏移失败: %w", err)
+	}
+
+	// Capture small original bytes for hot-cache pre-warming when medium == original.
+	var origHotBytes []byte
+	if len(mediumBuf) == 0 && fileSize > 0 && fileSize <= maxSingleHotImageBytes {
+		if data, readErr := io.ReadAll(rs); readErr == nil && int64(len(data)) == fileSize {
+			origHotBytes = data
+			rs = bytes.NewReader(data)
+		} else if _, seekErr := rs.Seek(0, io.SeekStart); seekErr != nil {
+			return nil, fmt.Errorf("重置文件偏移失败: %w", seekErr)
+		}
+	}
+
+	// Upload original, medium, and thumb concurrently using errgroup.
+	var (
+		origInfo       minio.UploadInfo
+		mediumUploaded bool
+		mediumETag     string
+		thumbUploaded  bool
+	)
+	g, gctx := errgroup.WithContext(ctx)
+	g.Go(func() error {
+		info, err := Client.PutObject(gctx, bucketName, origName, rs, fileSize, minioPutOpts(contentType))
+		if err != nil {
+			return fmt.Errorf("上传原图失败: %w", err)
+		}
+		if info.Size <= 0 {
+			return fmt.Errorf("上传后文件为空，请重试")
+		}
+		origInfo = info
+		return nil
+	})
+	if len(mediumBuf) > 0 {
+		g.Go(func() error {
+			info, err := Client.PutObject(gctx, bucketName, mediumName, bytes.NewReader(mediumBuf), int64(len(mediumBuf)), minioPutOpts("image/jpeg"))
+			if err == nil {
+				mediumUploaded = true
+				mediumETag = info.ETag
+			}
+			// Non-fatal: fall back to original URL if medium upload fails.
+			return nil
+		})
+	}
+	if len(thumbBuf) > 0 {
+		g.Go(func() error {
+			_, err := Client.PutObject(gctx, bucketName, thumbName, bytes.NewReader(thumbBuf), int64(len(thumbBuf)), minioPutOpts("image/jpeg"))
+			if err == nil {
+				thumbUploaded = true
+			}
+			// Non-fatal: fall back to original URL if thumb upload fails.
+			return nil
+		})
+	}
+	if err := g.Wait(); err != nil {
+		// Original upload failed; clean up any variants that succeeded.
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = Client.RemoveObject(cleanupCtx, bucketName, origName, minioRemoveOpts())
+		if mediumUploaded {
+			_ = Client.RemoveObject(cleanupCtx, bucketName, mediumName, minioRemoveOpts())
+		}
+		if thumbUploaded {
+			_ = Client.RemoveObject(cleanupCtx, bucketName, thumbName, minioRemoveOpts())
+		}
+		cancel()
+		return nil, err
 	}
 
 	result := &UploadResult{
 		UploadID: id,
 		Original: "/api/v1/images/" + origName,
+		Medium:   "/api/v1/images/" + origName,
+		Thumb:    "/api/v1/images/" + origName,
 	}
-
-	// Decode image for resizing
-	srcImg, err := decodeImage(bytes.NewReader(data), contentType)
-	if err != nil || srcImg == nil {
-		// Can't decode — medium and thumb fall back to original URL
-		result.Medium = result.Original
-		result.Thumb = result.Original
-		return result, nil
+	if mediumUploaded {
+		result.Medium = "/api/v1/images/" + mediumName
+		// Pre-warm immutable hot cache so post approval + AI indexing incurs 0 R2 reads.
+		PutHotImage(mediumName, mediumBuf, "image/jpeg", mediumETag)
+	} else if len(origHotBytes) > 0 {
+		PutHotImage(origName, origHotBytes, contentType, origInfo.ETag)
 	}
-
-	bounds := srcImg.Bounds()
-	w, h := bounds.Dx(), bounds.Dy()
-
-	// Generate thumb (square crop → fit 300x300)
-	thumbImg := squareCrop(srcImg, w, h)
-	thumbImg = imaging.Fit(thumbImg, ThumbSize, ThumbSize, imaging.Lanczos)
-	thumbBuf, err := encodeJPEG(thumbImg, 82)
-	if err != nil {
-		result.Thumb = result.Original
-	} else {
-		thumbName := fmt.Sprintf("posts/thumb/%s/%s.jpg", datePrefix, id)
-		_, err = Client.PutObject(context.Background(), bucketName, thumbName,
-			bytes.NewReader(thumbBuf), int64(len(thumbBuf)),
-			minioPutOpts("image/jpeg"))
-		if err == nil {
-			result.Thumb = "/api/v1/images/" + thumbName
-		} else {
-			result.Thumb = result.Original
-		}
+	if thumbUploaded {
+		result.Thumb = "/api/v1/images/" + thumbName
 	}
-
-	// Generate medium (fit within 1200, skip if smaller)
-	if w <= MediumSize && h <= MediumSize {
-		result.Medium = result.Original
-	} else {
-		mediumImg := imaging.Fit(srcImg, MediumSize, MediumSize, imaging.Lanczos)
-		mediumBuf, err := encodeJPEG(mediumImg, 90)
-		if err != nil {
-			result.Medium = result.Original
-		} else {
-			mediumName := fmt.Sprintf("posts/medium/%s/%s.jpg", datePrefix, id)
-			_, err = Client.PutObject(context.Background(), bucketName, mediumName,
-				bytes.NewReader(mediumBuf), int64(len(mediumBuf)),
-				minioPutOpts("image/jpeg"))
-			if err == nil {
-				result.Medium = "/api/v1/images/" + mediumName
-			} else {
-				result.Medium = result.Original
-			}
-		}
-	}
-
 	return result, nil
 }
 
@@ -189,10 +279,15 @@ func BatchIDFromObjectKey(objectKey string) string {
 	return name
 }
 
+type subImager interface {
+	SubImage(r image.Rectangle) image.Image
+}
+
 func squareCrop(img image.Image, w, h int) image.Image {
 	if w == h {
 		return img
 	}
+	b := img.Bounds()
 	size := w
 	offX := 0
 	offY := 0
@@ -202,6 +297,27 @@ func squareCrop(img image.Image, w, h int) image.Image {
 	} else {
 		size = w
 		offY = (h - w) / 2
+	}
+	x0 := b.Min.X + offX
+	y0 := b.Min.Y + offY
+	// Zero-copy view re-originated to (0,0)-(size,size) for common RGBA/NRGBA buffers.
+	switch src := img.(type) {
+	case *image.NRGBA:
+		return &image.NRGBA{
+			Pix:    src.Pix[src.PixOffset(x0, y0):],
+			Stride: src.Stride,
+			Rect:   image.Rect(0, 0, size, size),
+		}
+	case *image.RGBA:
+		return &image.RGBA{
+			Pix:    src.Pix[src.PixOffset(x0, y0):],
+			Stride: src.Stride,
+			Rect:   image.Rect(0, 0, size, size),
+		}
+	}
+	// Zero-copy SubImage view for other standard Go image types (e.g. *image.YCbCr).
+	if si, ok := img.(subImager); ok {
+		return si.SubImage(image.Rect(x0, y0, x0+size, y0+size))
 	}
 	return imaging.Crop(img, image.Rect(offX, offY, offX+size, offY+size))
 }

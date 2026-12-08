@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/zhoujianlin/ShareO/internal/model"
+	"github.com/zhoujianlin/ShareO/internal/pkg/upload"
 	"github.com/zhoujianlin/ShareO/internal/repository"
 )
 
@@ -95,6 +96,9 @@ func (s *PostService) Update(userID, postID int64, content string) (*model.Post,
 		return nil, err
 	}
 	publishIndexAction("delete", postID)
+	s.feedSvc.InvalidateCache()
+	InvalidateAllConversationCaches()
+	upload.InvalidateAllImageVisibility()
 
 	// Re-fetch to get fresh data (updated_at, etc.)
 	return s.postRepo.FindByID(postID)
@@ -115,6 +119,8 @@ func (s *PostService) Delete(userID, postID int64) error {
 	if err == nil {
 		publishIndexAction("delete", postID)
 		s.feedSvc.InvalidateCache()
+		InvalidateAllConversationCaches()
+		upload.InvalidateAllImageVisibility()
 	}
 	return err
 }
@@ -198,7 +204,7 @@ func (s *PostService) RecordView(postID, currentUserID int64) error {
 		return err
 	}
 	if post.UserID != currentUserID {
-		s.postRepo.IncrementView(postID)
+		RecordBufferedPostView(postID)
 	}
 	return nil
 }

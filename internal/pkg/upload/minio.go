@@ -65,25 +65,53 @@ func Init(cfg config.MinIOConfig, pool *pgxpool.Pool) error {
 
 func MaxUploadSize() int64 { return maxSize }
 
-func StatImage(objectName string) (*minio.ObjectInfo, error) {
-	info, err := Client.StatObject(context.Background(), bucketName, objectName, minio.StatObjectOptions{})
+func StatImage(ctx context.Context, objectName string) (*minio.ObjectInfo, error) {
+	if Client == nil {
+		return nil, fmt.Errorf("object storage client not initialized")
+	}
+	info, err := Client.StatObject(ctx, bucketName, objectName, minio.StatObjectOptions{})
 	if err != nil {
 		return nil, err
 	}
 	return &info, nil
 }
 
-func GetImage(objectName string) (io.ReadCloser, string, error) {
-	obj, err := Client.GetObject(context.Background(), bucketName, objectName, minio.GetObjectOptions{})
-	if err != nil {
-		return nil, "", err
+// GetImage fetches an object in a single GET request via minio.Core so object
+// storage and R2 quota transport only observe one read instead of HEAD + GET.
+func GetImage(ctx context.Context, objectName string) (io.ReadCloser, minio.ObjectInfo, error) {
+	if Client == nil {
+		return nil, minio.ObjectInfo{}, fmt.Errorf("object storage client not initialized")
 	}
-	stat, err := obj.Stat()
+	core := minio.Core{Client: Client}
+	body, info, _, err := core.GetObject(ctx, bucketName, objectName, minio.GetObjectOptions{})
 	if err != nil {
-		obj.Close()
-		return nil, "", err
+		return nil, minio.ObjectInfo{}, err
 	}
-	return obj, stat.ContentType, nil
+	return body, info, nil
+}
+
+// IsObjectNotFound reports whether an S3/MinIO error indicates the object does not exist.
+func IsObjectNotFound(err error) bool {
+	if err == nil {
+		return false
+	}
+	resp := minio.ToErrorResponse(err)
+	return resp.StatusCode == 404 || resp.Code == "NoSuchKey" || resp.Code == "NoSuchObject"
+}
+
+// RemoveObject deletes a single object, treating already-absent objects as success.
+func RemoveObject(ctx context.Context, objectName string) error {
+	if objectName == "" {
+		return nil
+	}
+	if Client == nil {
+		return fmt.Errorf("object storage client not initialized")
+	}
+	err := Client.RemoveObject(ctx, bucketName, objectName, minio.RemoveObjectOptions{})
+	if err != nil && IsObjectNotFound(err) {
+		return nil
+	}
+	return err
 }
 
 // RemoveObjects deletes a bounded set of generated upload objects. It is used
@@ -102,7 +130,7 @@ func RemoveObjects(ctx context.Context, objectNames []string) error {
 			continue
 		}
 		seen[objectName] = struct{}{}
-		if err := Client.RemoveObject(ctx, bucketName, objectName, minio.RemoveObjectOptions{}); err != nil && firstErr == nil {
+		if err := RemoveObject(ctx, objectName); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
