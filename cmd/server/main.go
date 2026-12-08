@@ -105,7 +105,7 @@ func main() {
 	}
 
 	// Init object storage
-	if err := initWithRetry("object storage", func() error { return upload.Init(cfg.MinIO) }); err != nil {
+	if err := initWithRetry("object storage", func() error { return upload.Init(cfg.MinIO, pool) }); err != nil {
 		log.Fatalf("Failed to init object storage: %v", err)
 	}
 	appCtx, cancelApp := context.WithCancel(context.Background())

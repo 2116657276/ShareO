@@ -97,6 +97,10 @@ func (h *UploadHandler) UploadImage(w http.ResponseWriter, r *http.Request) {
 			response.BadRequest(w, "图片内容无效或尺寸过大")
 			return
 		}
+		if errors.Is(err, upload.ErrR2Unavailable) {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
 		response.InternalError(w, "图片上传失败，请稍后重试")
 		return
 	}
@@ -137,6 +141,10 @@ func (h *UploadHandler) ServeImage(w http.ResponseWriter, r *http.Request) {
 	// HEAD request: just return headers
 	if r.Method == http.MethodHead {
 		info, err := upload.StatImage(objectName)
+		if errors.Is(err, upload.ErrR2Unavailable) {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
 		if err != nil {
 			w.WriteHeader(http.StatusNotFound)
 			return
@@ -149,6 +157,10 @@ func (h *UploadHandler) ServeImage(w http.ResponseWriter, r *http.Request) {
 	}
 
 	obj, contentType, err := upload.GetImage(objectName)
+	if errors.Is(err, upload.ErrR2Unavailable) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
 	if err != nil {
 		w.WriteHeader(http.StatusNotFound)
 		return

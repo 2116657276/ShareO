@@ -4,6 +4,9 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"strings"
+
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
@@ -14,12 +17,24 @@ var Client *minio.Client
 var bucketName string
 var maxSize int64 = 50 * 1024 * 1024 // 50MB
 
-func Init(cfg config.MinIOConfig) error {
+func Init(cfg config.MinIOConfig, pool *pgxpool.Pool) error {
 	options := &minio.Options{
 		Creds:  credentials.NewStaticV4(cfg.AccessKey, cfg.SecretKey, ""),
 		Secure: cfg.UseSSL,
 	}
 	if cfg.R2 {
+		if pool == nil {
+			return fmt.Errorf("R2 requires PostgreSQL quota storage")
+		}
+		transport, err := minio.DefaultTransport(true)
+		if err != nil {
+			return err
+		}
+		transport.MaxConnsPerHost = 4
+		options.Transport = &r2QuotaTransport{
+			next: transport, db: pool, endpoint: strings.ToLower(cfg.Endpoint), bucket: cfg.Bucket,
+		}
+		options.MaxRetries = 1
 		options.Secure = true
 		options.Region = "auto"
 		options.BucketLookup = minio.BucketLookupPath
@@ -65,6 +80,7 @@ func GetImage(objectName string) (io.ReadCloser, string, error) {
 	}
 	stat, err := obj.Stat()
 	if err != nil {
+		obj.Close()
 		return nil, "", err
 	}
 	return obj, stat.ContentType, nil
