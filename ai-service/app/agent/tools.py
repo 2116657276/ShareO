@@ -9,7 +9,7 @@ from typing import Any
 import httpx
 
 from app.config import settings
-from app.core.embedding import ImageEmbedder
+from app.core.embedding import ImageEmbedder, run_embedding
 from app.core.vectorstore import ImageVectorStore
 from app.rag.embedding import TextEmbedder
 from app.rag.vectorstore import TextVectorStore
@@ -197,7 +197,7 @@ class AgentToolRuntime:
     async def _semantic_search(self, args: dict[str, Any]) -> ToolExecution:
         query, limit = self._query(args)
         embedding_started = time.perf_counter()
-        vector = await asyncio.to_thread(self.text_embedder.embed_query, query)
+        vector = await asyncio.to_thread(run_embedding, self.text_embedder.embed_query, query)
         embedding_ms = (time.perf_counter() - embedding_started) * 1000
         retrieval_started = time.perf_counter()
         candidates = await self.text_vector_store.search(
@@ -301,7 +301,7 @@ class AgentToolRuntime:
         query, limit = self._query(args)
         limit = min(limit, 8)
         embedding_started = time.perf_counter()
-        vector = await asyncio.to_thread(self.image_embedder.encode_text, query)
+        vector = await asyncio.to_thread(run_embedding, self.image_embedder.encode_text, query)
         embedding_ms = (time.perf_counter() - embedding_started) * 1000
         retrieval_started = time.perf_counter()
         candidates = await self.image_vector_store.search(

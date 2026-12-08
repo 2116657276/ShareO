@@ -6,6 +6,7 @@ from typing import Any
 
 from pgvector import Vector
 
+from app.config import settings
 from app.core.pgvector import PostgresVectorDatabase
 
 
@@ -14,9 +15,18 @@ VECTOR_SIZE = 512
 
 
 class ImageVectorStore:
-    def __init__(self, database: PostgresVectorDatabase, collection_name: str = COLLECTION_NAME):
+    def __init__(
+        self, database: PostgresVectorDatabase, collection_name: str = COLLECTION_NAME,
+        *, model_revision: str | None = None,
+    ):
         self.database = database
         self.collection_name = collection_name
+        self.model_revision = model_revision
+        self.table, self.dimension = {
+            "torch": ("image_embeddings", VECTOR_SIZE),
+            "rn50-onnx": ("image_embeddings_rn50", 1024),
+            "vit-int8-onnx": ("image_embeddings_vit_int8", VECTOR_SIZE),
+        }[settings.image_backend]
         self._schema_validated = False
 
     async def ensure_collection(self) -> None:
@@ -27,18 +37,18 @@ class ImageVectorStore:
 
     async def validate_schema(self) -> None:
         row = await self.database.fetch_one(
-            """
+            f"""
             SELECT format_type(a.atttypid, a.atttypmod) AS type_name
             FROM pg_attribute AS a
-            WHERE a.attrelid = 'ai.image_embeddings'::regclass
+            WHERE a.attrelid = 'ai.{self.table}'::regclass
               AND a.attname = 'embedding'
               AND NOT a.attisdropped
             """
         )
-        if row is None or str(row.get("type_name", "")) != f"vector({VECTOR_SIZE})":
+        if row is None or str(row.get("type_name", "")) != f"vector({self.dimension})":
             raise RuntimeError(
                 "incompatible images vector column: "
-                f"expected vector({VECTOR_SIZE}), got {row.get('type_name') if row else 'missing'}"
+                f"expected vector({self.dimension}), got {row.get('type_name') if row else 'missing'}"
             )
 
     async def ensure_payload_indexes(self) -> None:
@@ -48,17 +58,23 @@ class ImageVectorStore:
     async def upsert(
         self,
         points: Sequence[dict[str, Any]],
+        *,
+        replace_post: int | None = None,
     ) -> None:
-        if not points:
+        if not points and replace_post is None:
             return
         await self.ensure_collection()
         async with self.database.transaction() as connection:
             async with connection.cursor() as cursor:
+                if replace_post is not None:
+                    await cursor.execute(
+                        f"DELETE FROM ai.{self.table} WHERE post_id = %s", (replace_post,)
+                    )
                 for point in points:
                     payload = point["payload"]
                     await cursor.execute(
-                        """
-                        INSERT INTO ai.image_embeddings
+                        f"""
+                        INSERT INTO ai.{self.table}
                             (image_id, post_id, object_key, created_at, model_revision, embedding)
                         VALUES (%s, %s, %s, %s, %s, %s)
                         ON CONFLICT (image_id) DO UPDATE SET
@@ -81,21 +97,22 @@ class ImageVectorStore:
     async def delete_post(self, post_id: int) -> None:
         await self.ensure_collection()
         await self.database.execute(
-            "DELETE FROM ai.image_embeddings WHERE post_id = %s", (int(post_id),)
+            f"DELETE FROM ai.{self.table} WHERE post_id = %s", (int(post_id),)
         )
 
     async def search(self, vector: Sequence[float], limit: int) -> list[dict[str, Any]]:
         await self.ensure_collection()
         query_vector = Vector(list(vector))
         rows = await self.database.fetch_all(
-            """
+            f"""
             SELECT image_id, post_id, object_key, created_at,
                    1 - (embedding <=> %s) AS score
-            FROM ai.image_embeddings
+            FROM ai.{self.table}
+            WHERE (%s::text IS NULL OR model_revision = %s)
             ORDER BY embedding <=> %s
             LIMIT %s
             """,
-            (query_vector, query_vector, int(limit)),
+            (query_vector, self.model_revision, self.model_revision, query_vector, int(limit)),
         )
         return [
             {
@@ -117,19 +134,21 @@ class ImageVectorStore:
     async def metadata(self) -> dict[str, Any]:
         await self.ensure_collection()
         count = await self.database.fetch_one(
-            "SELECT count(*)::bigint AS count FROM ai.image_embeddings"
+            f"SELECT count(*)::bigint AS count FROM ai.{self.table} "
+            "WHERE (%s::text IS NULL OR model_revision = %s)",
+            (self.model_revision, self.model_revision),
         )
         index = await self.database.fetch_one(
-            """
+            f"""
             SELECT EXISTS (
                 SELECT 1 FROM pg_indexes
-                WHERE schemaname = 'ai' AND indexname = 'idx_ai_image_embeddings_post'
+                WHERE schemaname = 'ai' AND indexname = 'idx_ai_{self.table}_post'
             ) AS indexed
             """
         )
         return {
             "collection": self.collection_name,
-            "dimension": VECTOR_SIZE,
+            "dimension": self.dimension,
             "distance": "Cosine",
             "points_count": int((count or {}).get("count", 0)),
             "post_id_indexed": bool((index or {}).get("indexed", False)),
@@ -138,7 +157,7 @@ class ImageVectorStore:
     async def inventory(self) -> list[dict[str, Any]]:
         await self.ensure_collection()
         rows = await self.database.fetch_all(
-            "SELECT image_id, post_id, model_revision FROM ai.image_embeddings ORDER BY image_id"
+            f"SELECT image_id, post_id, model_revision FROM ai.{self.table} ORDER BY image_id"
         )
         return [
             {

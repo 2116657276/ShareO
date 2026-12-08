@@ -128,6 +128,39 @@ Go、AI 和 MinIO 镜像的运行身份为 UID/GID `10001:10001`，运行日志�
 
 试跑仅使用合成账号、合成图片和试跑卷。暂停时执行 `shareo_compose --profile fixture stop`，保留卷以便继续验证。恢复时执行 `shareo_compose --profile fixture up --detach --wait`。
 
+## 低内存 VPS 部署
+
+低内存配置保留原有 Web、Bot、正文检索及语义搜图。建议先用 RN50，并在新部署前测量整栈
+峰值。原版 Compose 命令继续使用原 ViT；两种图片模型各有独立的 pgvector 表。
+在开发机的独立 Python 3.12 环境准备导出依赖，沿用 `ai-service/uv.lock` 的运行依赖，
+另装 `onnx==1.21.0`。导出 RN50 还需要 `cn-clip==1.6.0` 与适配开发机 PyTorch 的
+`torchvision`。将生成的目录传到 VPS，模型产物无需放入 Git。
+
+```bash
+PYTHONPATH=ai-service python scripts/export_image_encoder.py rn50-onnx /absolute/path/rn50
+export SHAREO_IMAGE_ARTIFACTS=/absolute/path/rn50
+
+shareo_lowmem() {
+  docker compose --project-name shareo-lowmem --env-file .local/shareo/compose/.env \
+    -f deploy/compose.orbstack.yaml -f deploy/compose.low-memory.yaml "$@"
+}
+
+shareo_lowmem config --quiet
+shareo_lowmem up --detach --build --wait
+shareo_lowmem exec -T ai-service python -m app.commands.reconcile_index
+shareo_lowmem exec -T ai-service python -m app.commands.reconcile_index --apply
+```
+
+已有数据库从原版切入时，在 `up` 前运行一次同项目的
+`shareo_lowmem run --rm postgres-init`，应用增量迁移。首次部署由 Compose 启动初始化服务。
+等待对账中的图片补建队列排空，再重复 dry-run 确认差异清零。RN50 默认阈值为 `0.48`，
+来自项目开发集的本地对照。使用备用 ViT INT8 时，以 `vit-int8-onnx` 重新导出模型目录，并
+设置 `SHAREO_IMAGE_BACKEND=vit-int8-onnx` 与 `SHAREO_IMAGE_SEARCH_SCORE_THRESHOLD=0.39`。
+保留 PyTorch 但启用单路推理时，设 `SHAREO_IMAGE_BACKEND=torch` 和阈值 `0.39`，
+模型目录可指向已有 RN50 产物，PyTorch 路径不会读取该目录。
+回到原版时在同一 Compose 项目只传基础配置，重建 app/AI 容器，再运行索引对账补齐期间变更。
+短测完使用该项目的 `stop`，保留卷供检查。
+
 ## 索引运维
 
 ```bash

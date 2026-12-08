@@ -15,7 +15,7 @@ from redis.asyncio import Redis
 from app.config import settings
 from app.agent.graph import AgentRunner
 from app.agent.tools import AgentToolRuntime
-from app.core.embedding import ImageEmbedder
+from app.core.embedding import ImageEmbedder, run_embedding
 from app.core.pgvector import PostgresVectorDatabase
 from app.core.source_fingerprint import PROCESS_SOURCE_FINGERPRINT, PROCESS_STARTED_AT
 from app.core.vectorstore import ImageVectorStore
@@ -29,7 +29,10 @@ logger = logging.getLogger(__name__)
 UNSAFE_INTERNAL_TOKENS = frozenset({"shareo-local-internal", "replace-with-a-random-value"})
 embedder = ImageEmbedder()
 vector_database = PostgresVectorDatabase(settings.database_url)
-vector_store = ImageVectorStore(vector_database, settings.image_collection)
+vector_store = ImageVectorStore(
+    vector_database, settings.image_collection,
+    model_revision=embedder.revision if settings.image_backend != "torch" else None,
+)
 text_embedder = TextEmbedder()
 text_vector_store = TextVectorStore(vector_database, settings.text_collection)
 llm_provider = OpenAICompatibleProvider(
@@ -105,6 +108,8 @@ async def lifespan(app: FastAPI):
     logger.setLevel(settings.log_level)
     logger.info("ai-service starting (log_level=%s)", settings.log_level)
     app.state.embedding_semaphore = asyncio.Semaphore(max(1, settings.embedding_concurrency))
+    if settings.image_backend != "torch":
+        await asyncio.to_thread(embedder.verify_artifacts)
     try:
         await vector_database.open()
     except Exception as exc:
@@ -126,12 +131,14 @@ async def lifespan(app: FastAPI):
         agent_runner=agent_runner,
     )
     app.state.worker_runtime = runtime
+    if settings.image_backend != "torch":
+        await vector_store.ensure_collection()
     await runtime.start()
     app.state.warmup_tasks = []
     if settings.embedding_warmup:
         warmups = (("image", embedder), ("text", text_embedder))
         for kind, model in warmups:
-            task = asyncio.create_task(asyncio.to_thread(model.warmup), name=f"warmup:{kind}")
+            task = asyncio.create_task(asyncio.to_thread(run_embedding, model.warmup), name=f"warmup:{kind}")
 
             def warmup_done(done: asyncio.Task, label: str = kind) -> None:
                 try:
@@ -388,7 +395,7 @@ async def search_images(
         if semaphore is None:
             semaphore = asyncio.Semaphore(max(1, settings.embedding_concurrency))
         async with semaphore:
-            vector = await asyncio.to_thread(embedder.encode_text, payload.query)
+            vector = await asyncio.to_thread(run_embedding, embedder.encode_text, payload.query)
         requested = min(payload.limit, settings.search_max_limit)
         candidates = min(
             requested * max(1, settings.search_candidate_multiplier),
@@ -426,7 +433,7 @@ async def search_posts(
         if semaphore is None:
             semaphore = asyncio.Semaphore(max(1, settings.embedding_concurrency))
         async with semaphore:
-            vector = await asyncio.to_thread(text_embedder.embed_query, payload.query)
+            vector = await asyncio.to_thread(run_embedding, text_embedder.embed_query, payload.query)
         results = await text_vector_store.search(vector, payload.limit)
         logger.info(
             "post semantic search complete query_length=%d requested=%d results=%d duration_ms=%.1f",

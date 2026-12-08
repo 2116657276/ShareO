@@ -55,6 +55,8 @@ class TextEmbedder:
                 else:
                     factory = self._model_factory
                 options = {"model_name": self.model_name}
+                if settings.low_memory:
+                    options["threads"] = 1
                 if self.cache_dir:
                     options["cache_dir"] = self.cache_dir
                 self._model = factory(**options)

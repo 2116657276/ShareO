@@ -1,0 +1,23 @@
+services:
+  app:
+    environment:
+      SHAREO_IMAGE_SEARCH_SCORE_THRESHOLD: ${SHAREO_IMAGE_SEARCH_SCORE_THRESHOLD:-0.48}
+  ai-service:
+    environment:
+      SHAREO_AI_LOW_MEMORY: "true"
+      SHAREO_AI_IMAGE_BACKEND: ${SHAREO_IMAGE_BACKEND:-rn50-onnx}
+      SHAREO_AI_IMAGE_ARTIFACT_DIR: /image-artifacts
+      SHAREO_AI_EMBEDDING_DEVICE: cpu
+      SHAREO_AI_EMBEDDING_WARMUP: "false"
+      SHAREO_AI_EMBEDDING_BATCH_SIZE: "1"
+      SHAREO_AI_EMBEDDING_CONCURRENCY: "1"
+      OMP_NUM_THREADS: "1"
+      OPENBLAS_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+    volumes:
+      - type: bind
+        source: ${SHAREO_IMAGE_ARTIFACTS:?set SHAREO_IMAGE_ARTIFACTS to the bundle directory}
+        target: /image-artifacts
+        read_only: true
+        bind:
+          create_host_path: false

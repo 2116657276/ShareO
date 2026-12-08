@@ -11,7 +11,7 @@ import httpx
 from PIL import Image
 
 from app.config import settings
-from app.core.embedding import ImageEmbedder
+from app.core.embedding import ImageEmbedder, run_embedding
 from app.core.vectorstore import ImageVectorStore, image_payload
 from app.rag.indexer import TextIndexer
 
@@ -55,6 +55,13 @@ class ImageIndexer:
         if errors:
             raise RuntimeError(f"{len(errors)} post index operation(s) failed") from errors[0]
 
+    def _encode_batch(self, images: list[Image.Image]) -> list[list[float]]:
+        try:
+            return run_embedding(self.embedder.encode_images, images)
+        finally:
+            for image in images:
+                image.close()
+
     async def _replace_images(self, post_id: int, payload: dict[str, Any], started: float) -> None:
         images = payload.get("images", [])
         if not images:
@@ -67,42 +74,24 @@ class ImageIndexer:
             )
             return
 
-        download_started = time.perf_counter()
-        loaded: list[Image.Image] = []
-        for image in images:
-            image_response = await self.http.get(
-                f"{self.go_base_url}{image['image_url']}",
-                timeout=30.0,
-            )
-            image_response.raise_for_status()
-            with Image.open(BytesIO(image_response.content)) as source:
-                loaded.append(source.convert("RGB"))
-        logger.info(
-            "image download complete post_id=%d count=%d duration_ms=%.1f",
-            post_id,
-            len(loaded),
-            (time.perf_counter() - download_started) * 1000,
-        )
-        try:
-            encode_started = time.perf_counter()
-            vectors = []
-            batch_size = max(1, settings.embedding_batch_size)
-            for batch_start in range(0, len(loaded), batch_size):
-                vectors.extend(
-                    await asyncio.to_thread(
-                        self.embedder.encode_images,
-                        loaded[batch_start : batch_start + batch_size],
+        vectors = []
+        batch_size = 1 if settings.low_memory else settings.embedding_batch_size
+        for batch_start in range(0, len(images), batch_size):
+            loaded: list[Image.Image] = []
+            try:
+                for image in images[batch_start : batch_start + batch_size]:
+                    response = await self.http.get(
+                        f"{self.go_base_url}{image['image_url']}", timeout=30.0
                     )
-                )
-            logger.info(
-                "image embedding complete post_id=%d count=%d duration_ms=%.1f",
-                post_id,
-                len(vectors),
-                (time.perf_counter() - encode_started) * 1000,
-            )
-        finally:
-            for image in loaded:
-                image.close()
+                    response.raise_for_status()
+                    with Image.open(BytesIO(response.content)) as source:
+                        loaded.append(source.convert("RGB"))
+                batch = loaded
+                loaded = []
+                vectors.extend(await asyncio.to_thread(self._encode_batch, batch))
+            finally:
+                for image in loaded:
+                    image.close()
         if len(vectors) != len(images):
             raise RuntimeError("embedding count does not match image count")
         points = [
@@ -114,20 +103,18 @@ class ImageIndexer:
                     image["image_id"],
                     image["object_key"],
                     image["created_at"],
-                    settings.embedding_revision,
+                    (self.embedder.revision if settings.image_backend != "torch"
+                     else settings.embedding_revision),
                 ),
             }
             for image, vector in zip(images, vectors, strict=True)
         ]
-        delete_started = time.perf_counter()
-        await self.vector_store.delete_post(post_id)
-        logger.info(
-            "image pgvector delete complete post_id=%d reason=replace duration_ms=%.1f",
-            post_id,
-            (time.perf_counter() - delete_started) * 1000,
-        )
         upsert_started = time.perf_counter()
-        await self.vector_store.upsert(points)
+        if settings.low_memory:
+            await self.vector_store.upsert(points, replace_post=post_id)
+        else:
+            await self.vector_store.delete_post(post_id)
+            await self.vector_store.upsert(points)
         logger.info(
             "image pgvector upsert complete post_id=%d images=%d duration_ms=%.1f total_ms=%.1f",
             post_id,

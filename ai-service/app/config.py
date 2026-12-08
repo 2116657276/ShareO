@@ -1,3 +1,5 @@
+from typing import Literal
+
 from pydantic_settings import BaseSettings
 from pydantic import model_validator
 from urllib.parse import quote, urlsplit, urlunsplit
@@ -12,6 +14,9 @@ class Settings(BaseSettings):
     db_password: str = ""
     internal_token: str = ""  # X-Internal-Token for Go ↔ Python communication
     go_base_url: str = "http://127.0.0.1:8080"
+    low_memory: bool = False
+    image_backend: Literal["torch", "rn50-onnx", "vit-int8-onnx"] = "torch"
+    image_artifact_dir: str = ""
     embedding_model: str = "OFA-Sys/chinese-clip-vit-base-patch16"
     embedding_revision: str = "36e679e65c2a2fead755ae21162091293ad37834"
     model_cache_dir: str = ""

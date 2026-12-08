@@ -7,6 +7,7 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
+from app.core.embedding import run_embedding
 from app.config import settings
 from app.rag.embedding import TextEmbedder
 from app.rag.provider import LLMResponseError, OpenAICompatibleProvider
@@ -115,7 +116,7 @@ class RAGPipeline:
     ) -> RAGAnswer:
         total_started = time.perf_counter()
         embedding_started = time.perf_counter()
-        vector = await asyncio.to_thread(self.embedder.embed_query, question)
+        vector = await asyncio.to_thread(run_embedding, self.embedder.embed_query, question)
         embedding_ms = (time.perf_counter() - embedding_started) * 1000
 
         retrieval_started = time.perf_counter()

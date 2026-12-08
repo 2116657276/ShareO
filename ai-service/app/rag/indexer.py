@@ -5,6 +5,7 @@ import logging
 import time
 from typing import Any
 
+from app.core.embedding import run_embedding
 from app.config import settings
 from app.rag.chunking import chunk_text
 from app.rag.embedding import TextEmbedder
@@ -39,7 +40,7 @@ class TextIndexer:
             return
 
         encode_started = time.perf_counter()
-        vectors = await asyncio.to_thread(self.embedder.embed_documents, chunks)
+        vectors = await asyncio.to_thread(run_embedding, self.embedder.embed_documents, chunks)
         logger.info(
             "text embedding complete post_id=%d chunks=%d duration_ms=%.1f",
             post_id,

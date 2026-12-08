@@ -291,3 +291,48 @@ async def test_image_pgvector_upsert_search_replace_and_delete():
         if opened:
             await database.execute("DELETE FROM ai.image_embeddings WHERE image_id = %s", (7001,))
         await database.close()
+
+
+@pytest.mark.integration
+async def test_image_backends_keep_vectors_separate_and_replace_atomically(monkeypatch):
+    from datetime import datetime, timezone
+
+    from psycopg.errors import DataException
+
+    from app.config import settings
+
+    url = os.getenv("SHAREO_TEST_AI_DATABASE_URL")
+    if not url:
+        pytest.skip("set SHAREO_TEST_AI_DATABASE_URL to run PostgreSQL/pgvector integration tests")
+    database = PostgresVectorDatabase(url)
+    baseline = ImageVectorStore(database)
+    monkeypatch.setattr(settings, "image_backend", "rn50-onnx")
+    candidate = ImageVectorStore(database, model_revision="rn50-current")
+    different_revision = ImageVectorStore(database, model_revision="rn50-other")
+    post_id = 10**10 + uuid.uuid4().int % 10**9
+    now = datetime.now(timezone.utc)
+
+    def point(image_id, dimension, revision):
+        return {
+            "image_id": image_id,
+            "vector": [1.0] + [0.0] * (dimension - 1),
+            "payload": image_payload(post_id, image_id, str(image_id), now, revision),
+        }
+
+    old = point(post_id, 512, "vit-current")
+    new = point(post_id, 1024, "rn50-current")
+    await database.open()
+    try:
+        await baseline.upsert([old])
+        await candidate.upsert([new], replace_post=post_id)
+        assert (await baseline.search(old["vector"], 1))[0]["image_id"] == post_id
+        assert (await candidate.search(new["vector"], 1))[0]["image_id"] == post_id
+        assert await different_revision.search(new["vector"], 1) == []
+
+        with pytest.raises(DataException):
+            await candidate.upsert([point(post_id + 1, 512, "rn50-current")], replace_post=post_id)
+        assert (await candidate.search(new["vector"], 1))[0]["image_id"] == post_id
+    finally:
+        await candidate.delete_post(post_id)
+        await baseline.delete_post(post_id)
+        await database.close()

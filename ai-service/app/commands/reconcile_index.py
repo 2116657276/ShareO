@@ -10,6 +10,7 @@ from redis.asyncio import Redis
 
 from app.config import settings
 from app.core.pgvector import PostgresVectorDatabase
+from app.core.embedding import ImageEmbedder
 from app.core.vectorstore import ImageVectorStore
 from app.rag.chunking import chunk_text
 from app.rag.vectorstore import TextVectorStore
@@ -102,7 +103,7 @@ async def reconcile(apply: bool) -> dict:
             image_inventory = await vector_store.inventory()
             text_inventory = await text_vector_store.inventory()
             image_repair, image_stale = calculate_diff(
-                desired_images, image_inventory, settings.embedding_revision
+                desired_images, image_inventory, ImageEmbedder().revision
             )
             text_repair, text_stale = calculate_text_diff(
                 desired_chunks, text_inventory, settings.text_embedding_model

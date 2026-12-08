@@ -3,7 +3,7 @@
 import logging
 import time
 from collections.abc import Sequence
-from threading import Lock
+from threading import BoundedSemaphore, Lock
 from typing import Any
 
 from PIL import Image
@@ -11,6 +11,14 @@ from PIL import Image
 from app.config import settings
 
 logger = logging.getLogger(__name__)
+_inference_slot = BoundedSemaphore(1)
+
+
+def run_embedding(operation, *args):
+    if settings.low_memory:
+        with _inference_slot:
+            return operation(*args)
+    return operation(*args)
 
 
 class ImageEmbedder:
@@ -23,6 +31,14 @@ class ImageEmbedder:
         processor_factory: Any = None,
         model_factory: Any = None,
     ):
+        self.backend = settings.image_backend
+        if self.backend != "torch":
+            from app.core.onnx_image import OnnxImageEncoder
+
+            self._onnx = OnnxImageEncoder(self.backend, settings.image_artifact_dir)
+            self.model_name = self._onnx.model_name
+            self.revision = self._onnx.revision
+            return
         self.model_name = model_name or settings.embedding_model
         self.requested_device = device or settings.embedding_device
         self.revision = revision if revision is not None else settings.embedding_revision
@@ -38,18 +54,20 @@ class ImageEmbedder:
 
     @property
     def state(self) -> str:
-        return self._state
+        return self._onnx.state if self.backend != "torch" else self._state
 
     @property
     def loaded(self) -> bool:
-        return self._model is not None and self._state == "ready"
+        return self.state == "ready"
 
     @property
     def error(self) -> str:
-        return self._error
+        return self._onnx.error if self.backend != "torch" else self._error
 
     @property
     def device(self) -> str:
+        if self.backend != "torch":
+            return "cpu"
         if self._device is None:
             self._device = self._resolve_device()
         return str(self._device)
@@ -57,6 +75,8 @@ class ImageEmbedder:
     def _resolve_device(self) -> Any:
         import torch
 
+        if settings.low_memory:
+            torch.set_num_threads(1)
         if self.requested_device != "auto":
             return torch.device(self.requested_device)
         if torch.cuda.is_available():
@@ -114,15 +134,22 @@ class ImageEmbedder:
                 )
                 raise
 
+    def verify_artifacts(self) -> None:
+        self._onnx.verify()
+
     def warmup(self) -> None:
-        self._load()
+        if self.backend == "torch":
+            self._load()
+        else:
+            self._onnx.warmup()
 
     def metadata(self) -> dict[str, Any]:
         return {
             "model": self.model_name,
             "revision": self.revision,
             "device": self.device,
-            "dimension": 512,
+            "dimension": 1024 if self.backend == "rn50-onnx" else 512,
+            "backend": self.backend,
             "state": self.state,
             "error": self.error,
         }
@@ -140,6 +167,8 @@ class ImageEmbedder:
         return pooler_output if pooler_output is not None else output
 
     def encode_images(self, images: Sequence[Image.Image]) -> list[list[float]]:
+        if self.backend != "torch":
+            return self._onnx.encode_images(images)
         if not images:
             return []
         import torch
@@ -160,6 +189,8 @@ class ImageEmbedder:
         return result
 
     def encode_text(self, query: str) -> list[float]:
+        if self.backend != "torch":
+            return self._onnx.encode_text(query)
         import torch
 
         started = time.perf_counter()
