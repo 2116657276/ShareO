@@ -43,7 +43,10 @@ type ChatRepo struct {
 	db *pgxpool.Pool
 }
 
-var ErrInvalidBotConversation = errors.New("invalid bot conversation")
+var (
+	ErrInvalidBotConversation = errors.New("invalid bot conversation")
+	ErrBotTaskOrderPending    = errors.New("predecessor bot task still pending")
+)
 var ErrBotTaskCapacity = errors.New("bot task capacity exceeded")
 
 const maxPendingBotTasksPerUser = 20
@@ -601,6 +604,20 @@ func (r *ChatRepo) CreateBotReplyWithMeta(ctx context.Context, sourceMessageID, 
 		}
 		if !errors.Is(err, ErrNotFound) {
 			return err
+		}
+		var earlierPending bool
+		if err := tx.QueryRow(ctx, `
+            SELECT EXISTS (
+                SELECT 1 FROM bot_task_outbox AS task
+                WHERE task.conversation_id = $1
+                  AND task.message_id < $2
+                  AND task.status IN ('pending', 'published')
+                  AND NOT EXISTS (SELECT 1 FROM bot_replies AS br WHERE br.source_message_id = task.message_id)
+            )`, conversationID, sourceMessageID).Scan(&earlierPending); err != nil {
+			return err
+		}
+		if earlierPending {
+			return ErrBotTaskOrderPending
 		}
 		filtered, err := filterBotCitations(ctx, queries, citations)
 		if err != nil {

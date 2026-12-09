@@ -797,7 +797,15 @@ func (s *ChatService) ReplyAsBot(
 			ctx, sourceMessageID, conversationID, content, citations,
 		)
 	}
+	if errors.Is(err, repository.ErrBotTaskOrderPending) {
+		return nil, ErrBotTaskOrderPending
+	}
 	if errors.Is(err, repository.ErrInvalidBotConversation) || errors.Is(err, repository.ErrNotFound) {
+		if orderRepo, ok := s.repo.(botOutboxOrderingRepository); ok {
+			if dropErr := orderRepo.MarkBotTaskDropped(ctx, sourceMessageID, "invalid_bot_reply"); dropErr != nil {
+				slog.Warn("failed to mark permanently invalid bot reply dropped", "message_id", sourceMessageID, "err", dropErr)
+			}
+		}
 		return nil, chatError(ErrChatForbidden, "不是有效的 Bot 私聊")
 	}
 	if err != nil {

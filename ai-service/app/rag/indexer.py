@@ -6,6 +6,7 @@ import time
 from typing import Any
 
 from app.core.embedding import run_embedding
+from app.core.scheduler import FairInferenceScheduler
 from app.config import settings
 from app.rag.chunking import chunk_text, chunk_version, source_content_hash
 from app.rag.embedding import TextEmbedder
@@ -15,9 +16,16 @@ logger = logging.getLogger(__name__)
 
 
 class TextIndexer:
-    def __init__(self, embedder: TextEmbedder, vector_store: TextVectorStore) -> None:
+    def __init__(
+        self,
+        embedder: TextEmbedder,
+        vector_store: TextVectorStore,
+        *,
+        scheduler: FairInferenceScheduler | None = None,
+    ) -> None:
         self.embedder = embedder
         self.vector_store = vector_store
+        self.scheduler = scheduler
 
     async def delete_post(self, post_id: int) -> None:
         started = time.perf_counter()
@@ -41,7 +49,17 @@ class TextIndexer:
             return
 
         encode_started = time.perf_counter()
-        vectors = await asyncio.to_thread(run_embedding, self.embedder.embed_documents, chunks)
+        if self.scheduler is not None:
+            chunk_bytes = sum(len(chunk.encode("utf-8")) for chunk in chunks)
+            vectors = await self.scheduler.run(
+                run_embedding,
+                self.embedder.embed_documents,
+                chunks,
+                priority="background",
+                payload_bytes=chunk_bytes,
+            )
+        else:
+            vectors = await asyncio.to_thread(run_embedding, self.embedder.embed_documents, chunks)
         logger.info(
             "text embedding complete post_id=%d chunks=%d duration_ms=%.1f",
             post_id,

@@ -43,6 +43,7 @@ class OnnxImageEncoder:
         self._verified = False
         self._processor: dict[str, Any] = {}
         self._tokenizer: Any = None
+        self._text_tokenizer_configured_for: int | None = None
         self._query_cache = query_cache if query_cache is not None else default_query_cache
         if not artifact_dir:
             raise ValueError("SHAREO_AI_IMAGE_ARTIFACT_DIR is required for ONNX")
@@ -158,6 +159,22 @@ class OnnxImageEncoder:
             vectors.extend(self._encode_batch(session, {"pixels": features}))
         return vectors
 
+    def _ensure_text_tokenizer_configured(self, session: Any) -> None:
+        session_id = id(session)
+        if self._text_tokenizer_configured_for == session_id:
+            return
+        with self._lock:
+            if self._text_tokenizer_configured_for == session_id:
+                return
+            max_len = int(self._processor.get("max_text_length", 52))
+            self._tokenizer.enable_truncation(max_length=max_len)
+            if self._supports_dynamic_seq_len(session):
+                self._tokenizer.no_padding()
+            else:
+                fixed_len = int(session.get_inputs()[0].shape[1])
+                self._tokenizer.enable_padding(length=fixed_len, pad_id=0)
+            self._text_tokenizer_configured_for = session_id
+
     def encode_text(self, query: str) -> list[float]:
         cached = self._query_cache.get(
             backend=self.backend,
@@ -169,13 +186,7 @@ class OnnxImageEncoder:
             return cached
 
         session = self._load("text")
-        max_len = int(self._processor.get("max_text_length", 52))
-        self._tokenizer.enable_truncation(max_length=max_len)
-        if self._supports_dynamic_seq_len(session):
-            self._tokenizer.no_padding()
-        else:
-            fixed_len = int(session.get_inputs()[0].shape[1])
-            self._tokenizer.enable_padding(length=fixed_len, pad_id=0)
+        self._ensure_text_tokenizer_configured(session)
 
         encoding = self._tokenizer.encode(query)
         tokens = np.asarray([encoding.ids], dtype=np.int64)

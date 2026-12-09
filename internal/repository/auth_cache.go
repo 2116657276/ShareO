@@ -352,7 +352,7 @@ func StartAuthRevokeSubscriber(ctx context.Context) <-chan struct{} {
 	go func() {
 		defer close(done)
 		backoff := baseDelay
-		connectedOnce := false
+		needsClearOnConnect := false
 
 		for {
 			if ctx.Err() != nil {
@@ -366,6 +366,7 @@ func StartAuthRevokeSubscriber(ctx context.Context) <-chan struct{} {
 				if ctx.Err() != nil {
 					return
 				}
+				needsClearOnConnect = true
 				slog.Warn("auth revoke subscriber failed to subscribe; retrying", "err", err, "backoff", backoff)
 				timer := time.NewTimer(backoff)
 				select {
@@ -378,12 +379,12 @@ func StartAuthRevokeSubscriber(ctx context.Context) <-chan struct{} {
 				continue
 			}
 
-			if connectedOnce {
-				// Reconnected after a drop: clear L1 so any revocation missed
-				// while disconnected cannot linger in local memory.
+			if needsClearOnConnect {
+				// Connected after a disconnect or initial subscribe failure:
+				// clear L1 so any revocation missed while disconnected cannot linger.
 				ClearAuthL1Cache()
 			}
-			connectedOnce = true
+			needsClearOnConnect = true
 			backoff = baseDelay
 
 			for {

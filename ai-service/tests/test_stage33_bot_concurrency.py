@@ -224,3 +224,47 @@ async def test_dual_consumer_crash_reclaim_and_out_of_order_recovery():
     finally:
         await redis.delete(stream)
         await redis.aclose()
+
+
+async def test_consumer_stop_wakes_immediately_when_all_slots_are_busy() -> None:
+    """Calling stop() while all concurrency slots are occupied must not hang in slots.acquire()."""
+    redis = FakeStreamRedis(
+        [
+            ("1-0", {"conversation_id": "1", "message_id": "101"}),
+            ("2-0", {"conversation_id": "2", "message_id": "102"}),
+            ("3-0", {"conversation_id": "3", "message_id": "103"}),
+        ]
+    )
+    consumer = StreamConsumer(
+        redis,
+        "shareo:stream:bot_tasks",
+        "ai-workers",
+        "c-full",
+        max_concurrency=2,
+        partition_key="conversation_id",
+        max_inflight_per_partition=1,
+        drain_timeout_seconds=0.05,
+    )
+
+    started_count = 0
+    all_slots_full = asyncio.Event()
+
+    async def very_slow_handler(_msg_id: str, _fields: dict[str, Any]) -> None:
+        nonlocal started_count
+        started_count += 1
+        if started_count >= 2:
+            all_slots_full.set()
+        await asyncio.sleep(10.0)
+
+    run_task = asyncio.create_task(consumer.run(very_slow_handler))
+    await asyncio.wait_for(all_slots_full.wait(), timeout=2.0)
+    # Give the main loop a tick to block on _acquire_slot_or_stop(self._slots).
+    await asyncio.sleep(0.02)
+
+    started_stop = time.perf_counter()
+    consumer.stop()
+    await asyncio.wait_for(run_task, timeout=1.0)
+    elapsed = time.perf_counter() - started_stop
+
+    assert elapsed < 0.5, f"stop() hung while slots were full: elapsed={elapsed:.3f}s"
+    assert redis.acked == []

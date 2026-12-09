@@ -8,7 +8,7 @@ import json
 import threading
 from io import BytesIO
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import numpy as np
@@ -354,3 +354,64 @@ async def test_indexer_prefers_medium_and_falls_back_to_original():
     assert "/api/v1/images/posts/medium/2026/12/09/miss.jpg" in requested_paths
     assert "/api/v1/images/posts/original/2026/12/09/miss.png" in requested_paths
     store.upsert.assert_awaited_once()
+
+
+async def test_scheduler_cancellation_with_thread_exception_cleans_up_without_leak() -> None:
+    scheduler = FairInferenceScheduler(max_exec=1, max_queue=4, max_pending_bytes=1024)
+    started = threading.Event()
+    release = threading.Event()
+    unhandled: list[dict] = []
+    loop = asyncio.get_running_loop()
+    prev_handler = loop.get_exception_handler()
+
+    def capture_exception(_loop, context):
+        unhandled.append(context)
+
+    loop.set_exception_handler(capture_exception)
+    try:
+
+        def failing_job() -> None:
+            started.set()
+            release.wait(timeout=2.0)
+            raise RuntimeError("boom after cancel")
+
+        task = asyncio.create_task(scheduler.run(failing_job, priority="online", payload_bytes=256))
+        await asyncio.to_thread(started.wait, 2.0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert scheduler.active_exec == 1
+        assert scheduler.pending_bytes == 256
+        release.set()
+        for _ in range(50):
+            if scheduler.active_exec == 0:
+                break
+            await asyncio.sleep(0.01)
+
+        assert scheduler.active_exec == 0
+        assert scheduler.pending_bytes == 0
+        assert not scheduler._running_tasks
+        assert not unhandled
+    finally:
+        loop.set_exception_handler(prev_handler)
+
+
+def test_worker_runtime_wires_inference_scheduler_to_indexers() -> None:
+    from app.workers.runtime import WorkerRuntime
+
+    scheduler = FairInferenceScheduler(max_exec=1)
+    fake_redis = MagicMock()
+    fake_http = MagicMock()
+    runtime = WorkerRuntime(
+        embedder=MagicMock(),
+        vector_store=MagicMock(),
+        text_embedder=MagicMock(),
+        text_vector_store=MagicMock(),
+        redis=fake_redis,
+        http_client=fake_http,
+        inference_scheduler=scheduler,
+    )
+    assert runtime.indexer.scheduler is scheduler
+    assert runtime.indexer.text_indexer is not None
+    assert runtime.indexer.text_indexer.scheduler is scheduler

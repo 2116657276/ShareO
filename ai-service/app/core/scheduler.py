@@ -74,6 +74,7 @@ class FairInferenceScheduler:
         self._pending_bytes = 0
         self._seq = 0
         self._waiters: list[_Waiter] = []
+        self._running_tasks: set[asyncio.Task[Any]] = set()
 
     @property
     def active_exec(self) -> int:
@@ -157,14 +158,21 @@ class FairInferenceScheduler:
                 raise
 
         # Execute in worker thread. Crucially, if THIS coroutine is cancelled
-        # while the thread is still running, we attach a done callback to the
-        # thread task so the execution slot + byte budget are released ONLY AFTER
-        # the underlying thread finishes!
+        # while the thread is still running, we keep a strong reference to
+        # thread_task and attach a done callback so the execution slot + byte
+        # budget are released ONLY AFTER the underlying thread finishes, and any
+        # background exception is retrieved if the caller already left.
         thread_task = asyncio.create_task(asyncio.to_thread(fn, *args))
+        self._running_tasks.add(thread_task)
         released = False
+        caller_cancelled = False
 
-        def _release_once(_done: asyncio.Future[Any] | None = None) -> None:
+        def _release_once(done: asyncio.Task[Any]) -> None:
             nonlocal released
+            self._running_tasks.discard(done)
+            if caller_cancelled and not done.cancelled():
+                # Consume exception to prevent "Task exception was never retrieved".
+                _ = done.exception()
             if not released:
                 released = True
                 self._release_exec(size)
@@ -173,6 +181,7 @@ class FairInferenceScheduler:
         try:
             return await asyncio.shield(thread_task)
         except asyncio.CancelledError:
+            caller_cancelled = True
             # Caller is cancelled, but thread_task continues in background and
             # _release_once will release the slot only when the thread exits.
             raise

@@ -134,6 +134,7 @@ async def lifespan(app: FastAPI):
         text_vector_store=text_vector_store,
         rag_pipeline=rag_pipeline,
         agent_runner=agent_runner,
+        inference_scheduler=app.state.inference_scheduler,
     )
     app.state.worker_runtime = runtime
     if settings.image_backend != "torch":

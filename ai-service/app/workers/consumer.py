@@ -90,10 +90,12 @@ class StreamConsumer:
         self.max_inflight_per_partition = max_inflight_per_partition
         self.drain_timeout_seconds = max(0.0, float(drain_timeout_seconds))
         self._running = False
+        self._stop_event: asyncio.Event | None = None
         self._slots: asyncio.Semaphore | None = None
         self._in_flight: set[asyncio.Task[Any]] = set()
         self._partition_sems: dict[str, asyncio.Semaphore] = {}
         self._partition_refs: dict[str, int] = {}
+        self._partition_tails: dict[str, asyncio.Event] = {}
 
     async def ensure_group(self):
         """Create the consumer group if it does not exist."""
@@ -176,41 +178,55 @@ class StreamConsumer:
         else:
             self._partition_refs[key] = refs
 
-    async def _process_message(self, handler: Handler, msg_id: str, fields: dict[str, Any]):
+    async def _process_message(
+        self,
+        handler: Handler,
+        msg_id: str,
+        fields: dict[str, Any],
+        *,
+        prev_partition_done: asyncio.Event | None = None,
+        my_partition_done: asyncio.Event | None = None,
+    ):
         ownership_lost = asyncio.Event()
         heartbeat_task: asyncio.Task | None = None
-        if self.ownership_heartbeat_ms is not None:
-            try:
-                if not await self._renew_ownership(msg_id):
-                    logger.warning(
-                        "ownership lost before processing stream=%s id=%s consumer=%s",
-                        self.stream,
-                        msg_id,
-                        self.consumer,
-                    )
-                    return
-            except Exception:
-                logger.exception(
-                    "ownership verification failed stream=%s id=%s consumer=%s",
-                    self.stream,
-                    msg_id,
-                    self.consumer,
-                )
-                return
-            heartbeat_task = asyncio.create_task(
-                self._heartbeat_ownership(msg_id, ownership_lost),
-                name=f"stream-ownership:{self.stream}:{msg_id}",
-            )
-
         partition_val = (
             str(fields.get(self.partition_key))
             if self.partition_key and fields.get(self.partition_key) is not None
             else None
         )
         partition_sem = (
-            self._acquire_partition_sem(partition_val) if partition_val is not None else None
+            self._acquire_partition_sem(partition_val)
+            if partition_val is not None and my_partition_done is None
+            else None
         )
         try:
+            if self.ownership_heartbeat_ms is not None:
+                try:
+                    if not await self._renew_ownership(msg_id):
+                        logger.warning(
+                            "ownership lost before processing stream=%s id=%s consumer=%s",
+                            self.stream,
+                            msg_id,
+                            self.consumer,
+                        )
+                        return
+                except Exception:
+                    logger.exception(
+                        "ownership verification failed stream=%s id=%s consumer=%s",
+                        self.stream,
+                        msg_id,
+                        self.consumer,
+                    )
+                    return
+                heartbeat_task = asyncio.create_task(
+                    self._heartbeat_ownership(msg_id, ownership_lost),
+                    name=f"stream-ownership:{self.stream}:{msg_id}",
+                )
+
+            if prev_partition_done is not None:
+                await prev_partition_done.wait()
+                if not self._running:
+                    return
             if partition_sem is not None:
                 await partition_sem.acquire()
             try:
@@ -292,8 +308,15 @@ class StreamConsumer:
                 if partition_sem is not None:
                     partition_sem.release()
         finally:
-            if partition_val is not None:
+            if partition_sem is not None and partition_val is not None:
                 self._release_partition_ref(partition_val)
+            if my_partition_done is not None:
+                my_partition_done.set()
+                if (
+                    partition_val is not None
+                    and self._partition_tails.get(partition_val) is my_partition_done
+                ):
+                    self._partition_tails.pop(partition_val, None)
             if heartbeat_task is not None:
                 heartbeat_task.cancel()
                 await asyncio.gather(heartbeat_task, return_exceptions=True)
@@ -305,9 +328,27 @@ class StreamConsumer:
         fields: dict[str, Any],
         slots: asyncio.Semaphore,
     ) -> None:
+        prev_done: asyncio.Event | None = None
+        my_done: asyncio.Event | None = None
+        if (
+            self.partition_key
+            and self.max_inflight_per_partition == 1
+            and fields.get(self.partition_key) is not None
+        ):
+            partition_val = str(fields[self.partition_key])
+            prev_done = self._partition_tails.get(partition_val)
+            my_done = asyncio.Event()
+            self._partition_tails[partition_val] = my_done
+
         async def runner() -> None:
             try:
-                await self._process_message(handler, msg_id, fields)
+                await self._process_message(
+                    handler,
+                    msg_id,
+                    fields,
+                    prev_partition_done=prev_done,
+                    my_partition_done=my_done,
+                )
             finally:
                 slots.release()
 
@@ -381,9 +422,57 @@ class StreamConsumer:
                 task.cancel()
             await asyncio.gather(*still_running, return_exceptions=True)
 
+    async def _acquire_slot_or_stop(self, slots: asyncio.Semaphore) -> bool:
+        """Acquire a concurrency slot, returning False immediately if stop() is signalled."""
+        if not self._running:
+            return False
+        if not slots.locked():
+            await slots.acquire()
+            if not self._running:
+                slots.release()
+                return False
+            return True
+        stop_event = self._stop_event
+        if stop_event is None:
+            await slots.acquire()
+            if not self._running:
+                slots.release()
+                return False
+            return True
+        acquire_task = asyncio.create_task(slots.acquire())
+        stop_task = asyncio.create_task(stop_event.wait())
+        try:
+            done, pending = await asyncio.wait(
+                {acquire_task, stop_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+            if acquire_task in done and not acquire_task.cancelled():
+                acquire_task.result()
+                if not self._running:
+                    slots.release()
+                    return False
+                return True
+            return False
+        except BaseException:
+            for task in (acquire_task, stop_task):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(acquire_task, stop_task, return_exceptions=True)
+            if (
+                acquire_task.done()
+                and not acquire_task.cancelled()
+                and acquire_task.exception() is None
+            ):
+                slots.release()
+            raise
+
     async def run(self, handler: Handler):
         """Main loop: acquire slot -> XREADGROUP -> handle -> XACK."""
         self._running = True
+        self._stop_event = asyncio.Event()
         self._slots = asyncio.Semaphore(self.max_concurrency)
         try:
             while self._running:
@@ -412,10 +501,9 @@ class StreamConsumer:
                             for msg_id, fields in messages:
                                 await self._process_message(handler, msg_id, fields)
                     else:
-                        # Acquire a concurrency slot BEFORE pulling from Redis.
-                        await self._slots.acquire()
-                        if not self._running:
-                            self._slots.release()
+                        # Acquire a concurrency slot BEFORE pulling from Redis;
+                        # wake immediately if stop() is called while all slots are busy.
+                        if not await self._acquire_slot_or_stop(self._slots):
                             break
                         try:
                             results = await self.redis.xreadgroup(
@@ -425,7 +513,7 @@ class StreamConsumer:
                                 count=1,
                                 block=1000,
                             )
-                        except Exception:
+                        except BaseException:
                             self._slots.release()
                             raise
                         dispatched = False
@@ -472,3 +560,5 @@ class StreamConsumer:
 
     def stop(self):
         self._running = False
+        if self._stop_event is not None:
+            self._stop_event.set()

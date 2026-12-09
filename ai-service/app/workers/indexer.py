@@ -171,8 +171,9 @@ class ImageIndexer:
                     )
                 vectors.extend(batch_vectors)
         finally:
-            if prefetch_task is not None and not prefetch_task.done():
-                prefetch_task.cancel()
+            if prefetch_task is not None:
+                if not prefetch_task.done():
+                    prefetch_task.cancel()
                 await asyncio.gather(prefetch_task, return_exceptions=True)
 
         if len(vectors) != len(images):

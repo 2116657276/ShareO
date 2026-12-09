@@ -4,6 +4,7 @@ package repository
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -72,6 +73,10 @@ func TestStage33BotHistoryBeforeLimitAndOutboxOrderingCleanup(t *testing.T) {
 	}
 	if !blocked {
 		t.Fatal("expected afterMsgs[0] to be blocked by pending predecessor target")
+	}
+	// Attempting to commit a reply for afterMsgs[0] out of order must fail with ErrBotTaskOrderPending.
+	if _, _, err := repo.CreateBotReply(ctx, afterMsgs[0].ID, conv.ID, "premature reply", nil); !errors.Is(err, ErrBotTaskOrderPending) {
+		t.Fatalf("CreateBotReply(afterMsgs[0]) before target = %v, want ErrBotTaskOrderPending", err)
 	}
 
 	// Replying to target marks its outbox row 'replied' and unblocks afterMsgs[0].
