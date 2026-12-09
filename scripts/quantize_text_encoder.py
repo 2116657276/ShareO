@@ -1,0 +1,211 @@
+#!/usr/bin/env python3
+"""Build a checksummed dynamic-INT8 ONNX bundle for BAAI/bge-small-zh-v1.5.
+
+Run this script on a development/export host where ``onnxruntime.quantization``
+and ``onnx`` are installed (the slim runtime container strips quantization
+tooling).  The output bundle is directly loadable via
+``SHAREO_AI_TEXT_ARTIFACT_DIR`` with SHA-256 manifest verification.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import shutil
+import sys
+from pathlib import Path
+
+import numpy as np
+import onnx
+from onnxruntime.quantization import QuantType, quantize_dynamic
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+AI_SERVICE_DIR = REPO_ROOT / "ai-service"
+if str(AI_SERVICE_DIR) not in sys.path:
+    sys.path.insert(0, str(AI_SERVICE_DIR))
+
+from app.rag.embedding import OnnxTextModel, _resolve_onnx_text_bundle  # noqa: E402
+
+DEFAULT_MODEL_NAME = "BAAI/bge-small-zh-v1.5"
+
+# 14+ diverse verification samples covering Chinese, English, mixed text,
+# punctuation/whitespace, empty string, special tokens, and >512-token truncation.
+VERIFICATION_SAMPLES: list[tuple[str, str]] = [
+    ("zh_short", "黑猫"),
+    ("zh_medium", "一只黑色的猫坐在窗边晒太阳，旁边放着一杯热咖啡。"),
+    ("zh_tech", "PostgreSQL pgvector 半精度 halfvec HNSW 索引与低内存容器优化方案"),
+    ("zh_community", "周末去西湖边拍了几张胶片照片，大家觉得哪张构图更好？"),
+    ("en_short", "low memory container"),
+    ("en_medium", "ShareO community post search and RAG assistant evaluation benchmark 2026."),
+    ("mixed_short", "Docker + Redis 7 volatile-lru 48MB 内存限制"),
+    ("mixed_medium", "使用 ONNX Runtime dynamic INT8 量化 BAAI/bge-small-zh-v1.5 降低 RSS"),
+    ("punctuation", "！！！？？？……——【测试】《标题》（括号）@#￥%"),
+    ("whitespace", "   多个   空格\t和\n换行符   测试   "),
+    ("empty", ""),
+    ("special_tokens", "[CLS] [SEP] [PAD] [UNK] 特殊标记混排测试 [MASK]"),
+    ("zh_long_trunc", "这是一段用于测试超过五百一十二个标记截断行为的中文长文本段落，包含社区分享、摄影技巧与系统调优记录。" * 18),
+    ("en_long_trunc", "Long English passage to verify 512 token truncation alignment across FP32 and INT8 models. " * 40),
+    ("mixed_long_trunc", "ShareO 低内存架构演进：Go scratch 24MB + Python ONNX Runtime 334MB + pgvector halfvec 索引压缩实测。" * 14),
+]
+
+_WEIGHT_TYPES = {
+    "qint8": QuantType.QInt8,
+    "quint8": QuantType.QUInt8,
+}
+
+
+def _sha256_file(path: Path) -> str:
+    with path.open("rb") as source:
+        return hashlib.file_digest(source, "sha256").hexdigest()
+
+
+def quantize_text_bundle(
+    *,
+    source: Path,
+    output: Path,
+    model_name: str = DEFAULT_MODEL_NAME,
+    weight_type: str = "qint8",
+    per_channel: bool = True,
+    op_types: list[str] | None = None,
+    min_cosine: float = 0.97,
+    min_non_empty_cosine: float = 0.985,
+    overwrite: bool = False,
+) -> dict:
+    if weight_type not in _WEIGHT_TYPES:
+        raise ValueError(f"Unsupported weight_type: {weight_type}")
+
+    source_root, source_onnx, source_tokenizer = _resolve_onnx_text_bundle(
+        artifact_dir=str(source),
+        cache_dir=str(source),
+        model_name=model_name,
+    )
+    if output.exists():
+        if not overwrite:
+            raise FileExistsError(f"Output directory already exists: {output} (use --overwrite)")
+        shutil.rmtree(output)
+    output.mkdir(parents=True, exist_ok=True)
+
+    target_onnx = output / "model.onnx"
+    target_tokenizer = output / "tokenizer.json"
+
+    quantize_dynamic(
+        model_input=str(source_onnx),
+        model_output=str(target_onnx),
+        weight_type=_WEIGHT_TYPES[weight_type],
+        per_channel=per_channel,
+        op_types_to_quantize=op_types,
+        extra_options={"DefaultTensorType": onnx.TensorProto.FLOAT},
+    )
+    shutil.copy2(source_tokenizer, target_tokenizer)
+
+    files = {
+        target_onnx.name: _sha256_file(target_onnx),
+        target_tokenizer.name: _sha256_file(target_tokenizer),
+    }
+    manifest = {
+        "model_name": model_name,
+        "quantization": "dynamic-int8",
+        "weight_type": weight_type,
+        "per_channel": per_channel,
+        "op_types_to_quantize": op_types if op_types is not None else "default",
+        "source_model_file": source_onnx.name,
+        "source_model_sha256": _sha256_file(source_onnx),
+        "files": files,
+    }
+    manifest_path = output / "manifest.json"
+    manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+    # Verify numerical alignment through the exact runtime OnnxTextModel loader.
+    fp32_model = OnnxTextModel(model_name=model_name, artifact_dir=str(source_root), threads=1)
+    int8_model = OnnxTextModel(model_name=model_name, artifact_dir=str(output), threads=1)
+    texts = [text for _, text in VERIFICATION_SAMPLES]
+    fp32_vecs = np.asarray(list(fp32_model.passage_embed(texts, batch_size=8)), dtype=np.float32)
+    int8_vecs = np.asarray(list(int8_model.passage_embed(texts, batch_size=8)), dtype=np.float32)
+
+    cosines = np.sum(fp32_vecs * int8_vecs, axis=1)
+    max_abs_err = float(np.max(np.abs(fp32_vecs - int8_vecs)))
+    min_cos = float(np.min(cosines))
+    mean_cos = float(np.mean(cosines))
+    non_empty_cosines = [
+        float(c)
+        for (label, text), c in zip(VERIFICATION_SAMPLES, cosines, strict=True)
+        if text.strip()
+    ]
+    min_cos_non_empty = min(non_empty_cosines) if non_empty_cosines else min_cos
+
+    if min_cos < min_cosine:
+        worst_idx = int(np.argmin(cosines))
+        worst_label = VERIFICATION_SAMPLES[worst_idx][0]
+        raise ValueError(
+            f"Dynamic INT8 verification failed: min_cos={min_cos:.6f} < {min_cosine:.6f} "
+            f"(worst sample={worst_label})"
+        )
+    if min_cos_non_empty < min_non_empty_cosine:
+        raise ValueError(
+            f"Dynamic INT8 non-empty verification failed: "
+            f"min_cos_non_empty={min_cos_non_empty:.6f} < {min_non_empty_cosine:.6f}"
+        )
+
+    summary = {
+        "source_root": str(source_root),
+        "output": str(output),
+        "manifest_revision": int8_model.manifest_revision,
+        "fp32_bytes": source_onnx.stat().st_size,
+        "int8_bytes": target_onnx.stat().st_size,
+        "size_reduction_pct": round(
+            (1.0 - target_onnx.stat().st_size / source_onnx.stat().st_size) * 100.0, 2
+        ),
+        "sample_count": len(VERIFICATION_SAMPLES),
+        "min_cos": round(min_cos, 6),
+        "min_cos_non_empty": round(min_cos_non_empty, 6),
+        "mean_cos": round(mean_cos, 6),
+        "max_abs_err": round(max_abs_err, 6),
+    }
+    return summary
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--source",
+        type=Path,
+        required=True,
+        help="Path to FP32 bge-small-zh-v1.5 snapshot directory or HuggingFace cache directory",
+    )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        required=True,
+        help="Destination directory for the quantized ONNX bundle (e.g. .local/shareo/text-artifacts/bge-small-zh-v1.5-int8-dynamic)",
+    )
+    parser.add_argument("--model-name", default=DEFAULT_MODEL_NAME)
+    parser.add_argument("--weight-type", choices=("qint8", "quint8"), default="qint8")
+    parser.add_argument("--no-per-channel", action="store_true")
+    parser.add_argument(
+        "--op-types",
+        nargs="+",
+        default=None,
+        help="Optional explicit op_types_to_quantize list (default: ORT dynamic default)",
+    )
+    parser.add_argument("--min-cosine", type=float, default=0.97)
+    parser.add_argument("--min-non-empty-cosine", type=float, default=0.985)
+    parser.add_argument("--overwrite", action="store_true")
+    args = parser.parse_args()
+
+    summary = quantize_text_bundle(
+        source=args.source,
+        output=args.output,
+        model_name=args.model_name,
+        weight_type=args.weight_type,
+        per_channel=not args.no_per_channel,
+        op_types=args.op_types,
+        min_cosine=args.min_cosine,
+        min_non_empty_cosine=args.min_non_empty_cosine,
+        overwrite=args.overwrite,
+    )
+    print(json.dumps(summary, indent=2, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()
