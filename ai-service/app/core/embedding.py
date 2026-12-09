@@ -146,6 +146,22 @@ class ImageEmbedder:
         else:
             self._onnx.warmup()
 
+    @property
+    def image_tower_loaded(self) -> bool:
+        if self.backend != "torch":
+            return self._onnx.image_tower_loaded
+        return self._model is not None
+
+    def unload_image_tower_if_idle(self, idle_seconds: float | None = None) -> bool:
+        if self.backend == "torch":
+            return False
+        timeout = (
+            settings.image_tower_idle_unload_seconds
+            if idle_seconds is None
+            else idle_seconds
+        )
+        return self._onnx.unload_image_tower_if_idle(timeout)
+
     def metadata(self) -> dict[str, Any]:
         return {
             "model": self.model_name,

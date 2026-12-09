@@ -30,6 +30,7 @@ class Settings(BaseSettings):
     text_model_cache_dir: str = ""
     text_collection: str = "post_chunks"
     onnx_intra_op_threads: int = 0
+    image_tower_idle_unload_seconds: int = 0
     chunk_size: int = 400
     chunk_overlap: int = 80
     rag_top_k: int = 15
@@ -82,6 +83,7 @@ class Settings(BaseSettings):
         ranges = {
             "embedding_batch_size": (1, 128),
             "embedding_concurrency": (1, 32),
+            "image_tower_idle_unload_seconds": (0, 86_400),
             "chunk_size": (32, 2000),
             "rag_top_k": (1, 50),
             "rag_max_sources": (1, 20),

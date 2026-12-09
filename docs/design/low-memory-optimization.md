@@ -206,8 +206,12 @@ Stage 4: 实验驱动的激进压缩与按需存储演进（单因子 A/B 放行
 1. **双模型量化试验**：
    - 文本模型（`bge-small-zh-v1.5`、`rn50 text.onnx`）评估动态 INT8 量化；
    - 视觉模型（`rn50 image.onnx`，ResNet-50 `Conv` 主导）对比 QDQ 静态 INT8 校准量化（使用代表性图像校准）与 FP16；在目标 CPU 核验推理速度、RSS 与 38 题图搜 Recall@K / 阈值是否需要重标。
-2. **图像塔空闲卸载开关**：
-   - 空闲 120s 卸载视觉塔会话（保持 `/readyz/image-search` 为 ready 语义，用 `self._verified` 与 `self._tokenizer is None` 避免重载重复校验，glibc 下容错调用 `malloc_trim(0)`）；实测对比“稳态省 80–200 MB RSS”与“冷启动延迟/抖动”的净收益，按配置开关启用。
+2. **图像塔空闲卸载开关（子阶段 4A，已实现并完成 A/B 实测，默认关闭 `0` 待确认开启）**：
+   - 新增配置 `SHAREO_AI_IMAGE_TOWER_IDLE_UNLOAD_SECONDS`（默认 `0` 关闭，范围 `0..86400`，[config.py](../../ai-service/app/config.py)、[onnx_image.py](../../ai-service/app/core/onnx_image.py)、[embedding.py](../../ai-service/app/core/embedding.py)、[main.py](../../ai-service/app/main.py)、[compose.low-memory.yaml](../../deploy/compose.low-memory.yaml)）：仅卸载空闲超时且无在途推理的 `image` 视觉塔 ORT session，保留 `text` 塔、`self._verified`、`self._processor`、`self._tokenizer` 与 `/readyz/image-search` 的 `ready` 语义；Linux/glibc 下容错调用 `malloc_trim(0)`；`lifespan` 启动后台定时检查并在停机时干净取消。
+   - **同容器栈 A/B 实测（2026-12-09，ARM64 OrbStack 低内存栈，`vit-int8-dynamic` + `bge-small-zh-v1.5`，`scripts/test_api.sh` 均 48/48 PASS）**：
+     - 基线 A（`SHAREO_AI_IMAGE_TOWER_IDLE_UNLOAD_SECONDS=0`）：三塔全载后 `ai-service` `docker stats` `484.9 MiB`（闲置 20s 后 `491.7 MiB`），`/proc/1/status` `VmRSS = 546,008 kB`（`533.21 MiB`）、`VmHWM = 582,304 kB`（`568.66 MiB`），四核心服务合计 `537.5 MiB`；
+     - 实验 B（`SHAREO_AI_IMAGE_TOWER_IDLE_UNLOAD_SECONDS=15`，用于快速触发同一卸载路径）：三塔全载卸载前 `ai-service` `498.4 MiB`（`VmRSS = 560,132 kB / 547.00 MiB`，`VmHWM = 596,536 kB / 582.55 MiB`，四服务合计 `544.5 MiB`）→ 闲置 `16.9s` 卸载并 `malloc_trim=True` 后降至 **`322.7 MiB`**（净省 **`175.7 MiB / -35.3%`**，`VmRSS = 379,124 kB / 370.24 MiB` 净降 **`176.77 MiB / -32.3%`**，四服务合计降至 **`368.3 MiB`**）；卸载后 `/readyz/image-search` 仍返回 HTTP 200 `ready` 且 `/v1/search/images` 正常命中无需重载；再次触发新图索引冷重载耗时仅 **`107.1 ms`**（首次加载 `141.1 ms`，跳过 SHA-256 校验与 tokenizer 重载），重载后 `ai-service` `451.3 MiB`（`VmRSS = 510,916 kB`，`VmHWM` 维持 `596,536 kB` 未上涨）。
+   - **结论**：零精度影响，稳态净省约 `176 MiB` RSS，冷重载仅 `~107 ms`（位于异步图像索引后台路径，不影响在线搜图查询延迟），建议在 `deploy/compose.low-memory.yaml` 中默认开启 `120` 秒（待确认后切换默认）。
 3. **pgvector `halfvec` 分步迁移**：
    - 优先评估半精度 HNSW 索引 + 原精度重排（压缩索引体量与内存）；验收通过后再评估基础向量列迁为 `halfvec(1024)` / `halfvec(512)`（同步更新 [core/vectorstore.py](../../ai-service/app/core/vectorstore.py) 与 [rag/vectorstore.py](../../ai-service/app/rag/vectorstore.py) 的 schema 校验和 `HalfVector` 读写），并清理旧 `model_revision` 后置过滤。
 4. **实测触发的专项优化**：

@@ -108,6 +108,27 @@ class RAGAnswerRequest(BaseModel):
         return value
 
 
+async def _image_tower_idle_unload_loop(
+    target_embedder: ImageEmbedder,
+    idle_seconds: float,
+    *,
+    check_interval: float | None = None,
+) -> None:
+    interval = (
+        max(1.0, min(15.0, idle_seconds / 2.0))
+        if check_interval is None
+        else max(0.01, check_interval)
+    )
+    while True:
+        await asyncio.sleep(interval)
+        try:
+            await asyncio.to_thread(target_embedder.unload_image_tower_if_idle, idle_seconds)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("image tower idle unload check failed: %s", exc)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Startup and shutdown lifecycle for ai-service."""
@@ -168,8 +189,21 @@ async def lifespan(app: FastAPI):
 
             task.add_done_callback(warmup_done)
             app.state.warmup_tasks.append(task)
+    app.state.image_unload_task = None
+    if settings.image_backend != "torch" and settings.image_tower_idle_unload_seconds > 0:
+        app.state.image_unload_task = asyncio.create_task(
+            _image_tower_idle_unload_loop(
+                embedder,
+                float(settings.image_tower_idle_unload_seconds),
+            ),
+            name="image-tower-idle-unload",
+        )
 
     yield
+    unload_task = getattr(app.state, "image_unload_task", None)
+    if unload_task is not None and not unload_task.done():
+        unload_task.cancel()
+        await asyncio.gather(unload_task, return_exceptions=True)
     warmup_tasks = [task for task in app.state.warmup_tasks if not task.done()]
     for task in warmup_tasks:
         task.cancel()
