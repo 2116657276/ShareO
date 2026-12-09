@@ -45,9 +45,21 @@ VERIFICATION_SAMPLES: list[tuple[str, str]] = [
     ("whitespace", "   多个   空格\t和\n换行符   测试   "),
     ("empty", ""),
     ("special_tokens", "[CLS] [SEP] [PAD] [UNK] 特殊标记混排测试 [MASK]"),
-    ("zh_long_trunc", "这是一段用于测试超过五百一十二个标记截断行为的中文长文本段落，包含社区分享、摄影技巧与系统调优记录。" * 18),
-    ("en_long_trunc", "Long English passage to verify 512 token truncation alignment across FP32 and INT8 models. " * 40),
-    ("mixed_long_trunc", "ShareO 低内存架构演进：Go scratch 24MB + Python ONNX Runtime 334MB + pgvector halfvec 索引压缩实测。" * 14),
+    (
+        "zh_long_trunc",
+        "这是一段用于测试超过五百一十二个标记截断行为的中文长文本段落，包含社区分享、摄影技巧与系统调优记录。"
+        * 18,
+    ),
+    (
+        "en_long_trunc",
+        "Long English passage to verify 512 token truncation alignment across FP32 and INT8 models. "
+        * 40,
+    ),
+    (
+        "mixed_long_trunc",
+        "ShareO 低内存架构演进：Go scratch 24MB + Python ONNX Runtime 334MB + pgvector halfvec 索引压缩实测。"
+        * 14,
+    ),
 ]
 
 _WEIGHT_TYPES = {
@@ -179,9 +191,7 @@ def quantize_text_bundle(
         "manifest_revision": int8_model.manifest_revision,
         "fp32_bytes": source_onnx.stat().st_size,
         "int8_bytes": int8_bytes,
-        "size_reduction_pct": round(
-            (1.0 - int8_bytes / source_onnx.stat().st_size) * 100.0, 2
-        ),
+        "size_reduction_pct": round((1.0 - int8_bytes / source_onnx.stat().st_size) * 100.0, 2),
         "sample_count": len(VERIFICATION_SAMPLES),
         "min_cos": round(min_cos, 6),
         "min_cos_non_empty": round(min_cos_non_empty, 6),

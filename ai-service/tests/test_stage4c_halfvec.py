@@ -44,9 +44,7 @@ async def test_text_store_search_uses_halfvec_candidate_and_exact_rerank():
 
     # When candidate_limit > 40, raise hnsw.ef_search locally so HNSW does not truncate at 40.
     await store.search([1.0] * 512, 20)
-    assert database.fetch_all.call_args.kwargs == {
-        "local_settings": [("hnsw.ef_search", "60")]
-    }
+    assert database.fetch_all.call_args.kwargs == {"local_settings": [("hnsw.ef_search", "60")]}
 
 
 @pytest.mark.asyncio
@@ -67,9 +65,7 @@ async def test_image_store_search_uses_halfvec_and_clean_revision_filter(monkeyp
     assert isinstance(params_no_rev[0], HalfVector)
     assert params_no_rev[1] == 60  # max(20 * 3, 40)
     assert params_no_rev[4] == 20
-    assert database.fetch_all.call_args.kwargs == {
-        "local_settings": [("hnsw.ef_search", "60")]
-    }
+    assert database.fetch_all.call_args.kwargs == {"local_settings": [("hnsw.ef_search", "60")]}
 
     store_with_rev = ImageVectorStore(database, model_revision="rev-42")
     await store_with_rev.search([1.0] * 1024, 5)
@@ -180,12 +176,16 @@ async def test_halfvec_hnsw_indexes_exist_and_rerank_ordering_is_exact(monkeypat
                 {
                     "image_id": base_post_id + 1,
                     "vector": v_exact.tolist(),
-                    "payload": image_payload(base_post_id, base_post_id + 1, "old.jpg", now, "rev-4c-old"),
+                    "payload": image_payload(
+                        base_post_id, base_post_id + 1, "old.jpg", now, "rev-4c-old"
+                    ),
                 },
                 {
                     "image_id": base_post_id + 2,
                     "vector": v_close.tolist(),
-                    "payload": image_payload(base_post_id, base_post_id + 2, "new.jpg", now, "rev-4c-new"),
+                    "payload": image_payload(
+                        base_post_id, base_post_id + 2, "new.jpg", now, "rev-4c-new"
+                    ),
                 },
             ]
         )
@@ -256,7 +256,9 @@ async def test_halfvec_hnsw_indexes_exist_and_rerank_ordering_is_exact(monkeypat
         )
         assert len(rows_filtered) == 20
         # Exercise actual store.search() paths with candidate_limit > 40 on real PG17.
-        assert len(await ImageVectorStore(database, model_revision=None).search(q.tolist(), 60)) == 60
+        assert (
+            len(await ImageVectorStore(database, model_revision=None).search(q.tolist(), 60)) == 60
+        )
         assert len(await img_store.search(q.tolist(), 20)) == 20
     finally:
         await database.execute(

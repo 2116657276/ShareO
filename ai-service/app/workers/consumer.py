@@ -19,6 +19,7 @@ Handler = Callable[[str, dict[str, Any]], Awaitable[None]]
 class DeferTaskError(Exception):
     """Raised when a message must remain pending without counting as a failure."""
 
+
 OWNERSHIP_RENEW_SCRIPT = """
 local pending = redis.call('XPENDING', KEYS[1], KEYS[2], ARGV[1], ARGV[1], 1)
 if #pending == 0 or pending[1][2] ~= ARGV[2] then

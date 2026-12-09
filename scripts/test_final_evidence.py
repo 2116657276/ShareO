@@ -96,9 +96,7 @@ class EvidenceToolTests(unittest.TestCase):
                         "quality_gate_passed": False,
                     },
                 )
-            retained = json.loads(
-                (evidence_dir / "retained-runs.json").read_text(encoding="utf-8")
-            )
+            retained = json.loads((evidence_dir / "retained-runs.json").read_text(encoding="utf-8"))
         self.assertEqual(retained["authoritative_run_id"], "old-run")
         self.assertFalse(retained["runs"][0]["authoritative"])
 
@@ -126,9 +124,7 @@ class EvidenceToolTests(unittest.TestCase):
                         "quality_gate_passed": True,
                     },
                 )
-            retained = json.loads(
-                (evidence_dir / "retained-runs.json").read_text(encoding="utf-8")
-            )
+            retained = json.loads((evidence_dir / "retained-runs.json").read_text(encoding="utf-8"))
         self.assertEqual(retained["authoritative_run_id"], "new-run")
         self.assertTrue(retained["runs"][0]["authoritative"])
 

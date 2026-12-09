@@ -13,8 +13,8 @@
   ├─────────────────► MinIO（图片对象）
   └─内部 HTTP/token─► Python FastAPI 单进程
                         ├─API + index_post consumer + bot_tasks consumer
-                        ├─Chinese-CLIP / FastEmbed
-                        ├─RAG pipeline + LangGraph 只读 Agent（已实现）
+                        ├─Chinese-CLIP / BGE (ONNX Runtime + tokenizers)
+                        ├─RAG pipeline + 纯异步受控只读 Agent（已实现）
                         ├────────────────► PostgreSQL `ai` schema / pgvector（图片与正文向量）
                         └────────────────► 配置的 OpenAI-compatible LLM Provider
 ```
@@ -53,7 +53,7 @@ PostgreSQL 是业务真相；初始化脚本只建立 schema 并写入固定 Bot
 审核/编辑/驳回/删除 → index_post
   → Go 索引载荷与图片代理
   → Chinese-CLIP 写 images
-  → FastEmbed 写 post_chunks
+  → BGE ONNX 写 post_chunks
 ```
 
 ### Bot 回复
@@ -119,7 +119,7 @@ ShareO 的默认在线推理是固定 RAG，而不是自由规划：查询改写
 ```text
 用户发送 ai_mode=agent → 消息与 bot_task_outbox 同事务
   → publisher 发布 bot_tasks
-  → LangGraph StateGraph
+  → 纯异步受控 Agent 循环
   → 按问题意图收窄工具面
   → semantic_search / keyword_search / read_posts / search_images
   → Go 可见性复核后的观察结果

@@ -118,9 +118,7 @@ def validate_public_tree(failures: list[str]) -> None:
         if any(part.casefold() in PRIVATE_PATH_SEGMENTS for part in path.split("/")):
             failures.append(f"private runtime path must not be tracked: {path}")
         if PRIVATE_FILE_RE.search(path):
-            failures.append(
-                f"private configuration or key material must not be tracked: {path}"
-            )
+            failures.append(f"private configuration or key material must not be tracked: {path}")
 
 
 def validate_links(files: list[Path], failures: list[str]) -> None:
@@ -180,9 +178,7 @@ def validate_private_evidence(failures: list[str]) -> None:
         retained = {}
     authoritative_run_id = retained.get("authoritative_run_id")
     if authoritative_run_id != manifest.get("run_id"):
-        failures.append(
-            "retained-runs authoritative_run_id does not point to current run-manifest"
-        )
+        failures.append("retained-runs authoritative_run_id does not point to current run-manifest")
     if authoritative_run_id and not any(
         item.get("run_id") == authoritative_run_id for item in retained.get("runs", [])
     ):

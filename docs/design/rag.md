@@ -12,8 +12,8 @@
 
 - 与图片共用 `shareo:stream:index_post`。
 - 正文按段落和句末标点优先切分，目标 400 字符、重叠 80；除首块外仅选择严格大于上一块结束位置的新句界，确保每轮 `end` 严格前进且不产生退化重复块。
-- FastEmbed 模型固定 `BAAI/bge-small-zh-v1.5`，归一化 512 维，文档编码显式按受控 `batch_size` 分批执行。
-- PostgreSQL pgvector `ai.post_chunk_embeddings` 使用 cosine；chunk key 为 `post_id:chunk_no`，chunk ID 为其 UUIDv5。
+- 文本模型固定 `BAAI/bge-small-zh-v1.5`（经 `onnxruntime` + `tokenizers` 直载，支持 `SHAREO_AI_TEXT_ARTIFACT_DIR` 离线校验包与 `manifest.json` SHA-256 校验，默认 FP32），归一化 512 维，文档编码显式按受控 `batch_size` 分批执行。
+- PostgreSQL pgvector `ai.post_chunk_embeddings` 使用 `(embedding::halfvec(512)) halfvec_cosine_ops` 表达 HNSW 索引配合原精度 `vector(512)` 二阶段重排；chunk key 为 `post_id:chunk_no`，chunk ID 为其 UUIDv5。
 - 除 `post_id`、`chunk_id`、`chunk_text`、`model_name`、`created_at` 外，同时记录 `source_content_hash`、`chunk_version`、`model_revision` 与 `chunk_count` 指纹元数据，供 `reconcile_index` 按 `post_id` 游标分页识别正文修改与切块版本变化。
 - 删除、驳回或重新进入 pending 时同时清理图片和正文向量。
 

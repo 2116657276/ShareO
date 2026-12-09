@@ -153,9 +153,7 @@ class OnnxImageEncoder:
             )
             return session
 
-    def unload_image_tower_if_idle(
-        self, idle_seconds: float, *, now: float | None = None
-    ) -> bool:
+    def unload_image_tower_if_idle(self, idle_seconds: float, *, now: float | None = None) -> bool:
         if idle_seconds <= 0:
             return False
         current = self._clock() if now is None else now

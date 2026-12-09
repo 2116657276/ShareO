@@ -1164,15 +1164,16 @@ def presence_regression() -> None:
         order_before = [int(item["id"]) for item in listed]
         shape_before = conversation_shape(listed)
         print(
-            f"PASS presence mixed hub+redis+offline "
-            f"redis_{command}={after - before} order_ok=true",
+            f"PASS presence mixed hub+redis+offline redis_{command}={after - before} order_ok=true",
             flush=True,
         )
 
         sockets[1] = open_socket(peers[1]["token"])
         sockets[2] = open_socket(peers[2]["token"])
         wait_for(
-            lambda: all(online_map(owner_token).get(conversation) for conversation in conversations),
+            lambda: all(
+                online_map(owner_token).get(conversation) for conversation in conversations
+            ),
             timeout=10,
         )
         before = presence_command_calls(args.presence_command)
@@ -1182,14 +1183,18 @@ def presence_regression() -> None:
             raise AssertionError(
                 f"all-hub list used {after - before} {args.presence_command} commands"
             )
-        print("PASS all peers resolved from local hub with zero Redis presence commands", flush=True)
+        print(
+            "PASS all peers resolved from local hub with zero Redis presence commands", flush=True
+        )
 
         for index in (1, 2):
             sockets.pop(index).close()
         wait_for(lambda: online_map(owner_token).get(conversations[2]) is False, timeout=10)
         redis_write("SET", redis_key, str(int(time.time())), "EX", "120")
         wait_for(lambda: online_map(owner_token).get(conversations[1]) is True, timeout=5)
-        print("PASS WebSocket disconnect clears local presence; Redis peer remains online", flush=True)
+        print(
+            "PASS WebSocket disconnect clears local presence; Redis peer remains online", flush=True
+        )
 
         listed = api("GET", "/conversations", owner_token)
         order_before = [int(item["id"]) for item in listed]

@@ -155,11 +155,7 @@ class ImageEmbedder:
     def unload_image_tower_if_idle(self, idle_seconds: float | None = None) -> bool:
         if self.backend == "torch":
             return False
-        timeout = (
-            settings.image_tower_idle_unload_seconds
-            if idle_seconds is None
-            else idle_seconds
-        )
+        timeout = settings.image_tower_idle_unload_seconds if idle_seconds is None else idle_seconds
         return self._onnx.unload_image_tower_if_idle(timeout)
 
     def metadata(self) -> dict[str, Any]:

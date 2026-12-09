@@ -285,7 +285,9 @@ def test_onnx_image_preprocess_converts_rgba_to_rgb_before_resize(tmp_path):
     rgba[..., 0] = 200
     rgba[..., 1] = 100
     rgba[..., 2] = 50
-    rgba[..., 3] = 0  # fully transparent; resize-before-convert would zero RGB via premultiplication
+    rgba[..., 3] = (
+        0  # fully transparent; resize-before-convert would zero RGB via premultiplication
+    )
     img = Image.fromarray(rgba)
 
     actual = encoder._preprocess_image(img)

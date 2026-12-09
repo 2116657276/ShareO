@@ -284,7 +284,9 @@ async def test_rag_and_agent_use_online_scheduler_and_drain_waits_for_detached_t
 
     rag = RAGPipeline(FakeTextEmbedder(), text_store, provider, scheduler=scheduler)
     async with httpx.AsyncClient(
-        transport=httpx.MockTransport(lambda _req: httpx.Response(200, json={"data": {"items": []}}))
+        transport=httpx.MockTransport(
+            lambda _req: httpx.Response(200, json={"data": {"items": []}})
+        )
     ) as client:
         agent_tools = AgentToolRuntime(
             client,
@@ -299,9 +301,7 @@ async def test_rag_and_agent_use_online_scheduler_and_drain_waits_for_detached_t
 
         t_block = asyncio.create_task(scheduler.run(blocker, priority="online"))
         await asyncio.sleep(0.02)
-        t_bg = asyncio.create_task(
-            scheduler.run(lambda: order.append("bg"), priority="background")
-        )
+        t_bg = asyncio.create_task(scheduler.run(lambda: order.append("bg"), priority="background"))
         await asyncio.sleep(0.01)
         t_rag = asyncio.create_task(rag.answer("rag-q"))
         t_agent_txt = asyncio.create_task(

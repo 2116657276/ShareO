@@ -141,7 +141,7 @@ def test_idle_unload_and_reload_skips_reverify_and_keeps_ready(
     monkeypatch.setattr(
         onnx_image_module,
         "_malloc_trim",
-        lambda: (trim_calls.__setitem__("count", trim_calls["count"] + 1) or True),
+        lambda: trim_calls.__setitem__("count", trim_calls["count"] + 1) or True,
     )
 
     now = [100.0]
