@@ -246,6 +246,7 @@ func setup(ctx context.Context, mode string, templates *template.Template, trust
 	}
 
 	return r, func() {
+		chatSvc.Close()
 		hub.Stop()
 		stopBridge()
 		if bridgeStopped != nil {

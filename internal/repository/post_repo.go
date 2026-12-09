@@ -401,20 +401,37 @@ func (r *PostRepo) IncrementView(id int64) {
 	}
 }
 
+// sortedViewDeltas filters valid positive entries and returns parallel (ids, counts)
+// slices sorted by ascending post ID so multi-row UPDATE acquires row locks in a
+// deterministic global order and cannot deadlock with concurrent updates.
+func sortedViewDeltas(deltas map[int64]int32) ([]int64, []int32) {
+	if len(deltas) == 0 {
+		return nil, nil
+	}
+	ids := make([]int64, 0, len(deltas))
+	for id, delta := range deltas {
+		if id > 0 && delta > 0 {
+			ids = append(ids, id)
+		}
+	}
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	counts := make([]int32, len(ids))
+	for i, id := range ids {
+		counts[i] = deltas[id]
+	}
+	return ids, counts
+}
+
 // BatchIncrementViews applies aggregated view count deltas in one set-based UPDATE
 // without modifying updated_at (guarded by the conditional trg_posts_updated_at trigger).
 func (r *PostRepo) BatchIncrementViews(ctx context.Context, deltas map[int64]int32) error {
 	if DB == nil || len(deltas) == 0 {
 		return nil
 	}
-	ids := make([]int64, 0, len(deltas))
-	counts := make([]int32, 0, len(deltas))
-	for id, delta := range deltas {
-		if id > 0 && delta > 0 {
-			ids = append(ids, id)
-			counts = append(counts, delta)
-		}
-	}
+	ids, counts := sortedViewDeltas(deltas)
 	if len(ids) == 0 {
 		return nil
 	}

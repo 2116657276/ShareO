@@ -203,7 +203,7 @@ func (s *FeedService) GetFeed(req FeedReq, currentUserID int64) ([]model.Post, i
 func (s *FeedService) loadPublicFeedPage(req FeedReq) ([]model.Post, int64, error) {
 	if req.Page == 1 && req.Sort == model.SortLatest && req.UserID == nil {
 		cached, cachedTotal, ok := s.getCachedFeed()
-		if ok && len(cached) >= req.PageSize {
+		if ok && (len(cached) >= req.PageSize || int64(len(cached)) == cachedTotal) {
 			result := cached
 			if len(result) > req.PageSize {
 				result = result[:req.PageSize]
@@ -344,11 +344,10 @@ func (s *FeedService) cacheFeed(posts []model.Post, total int64) {
 }
 
 func (s *FeedService) InvalidateCache() {
-	InvalidateFeedL1Cache()
-	if repository.RDB == nil {
-		return
+	if repository.RDB != nil {
+		repository.RDB.Del(context.Background(), "feed:latest:page1")
 	}
-	repository.RDB.Del(context.Background(), "feed:latest:page1")
+	InvalidateFeedL1Cache()
 }
 
 func (s *FeedService) getCachedFeed() ([]model.Post, int64, bool) {

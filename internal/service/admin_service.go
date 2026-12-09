@@ -60,6 +60,7 @@ func (s *AdminService) DeletePost(postID int64, adminID int64) error {
 	}
 	publishIndexAction("delete", postID)
 	s.feedSvc.InvalidateCache()
+	InvalidateSearchCaches()
 	InvalidateAllConversationCaches()
 	upload.InvalidateAllImageVisibility()
 	s.writeAdminLog(adminID, "delete_post", fmt.Sprintf("post_id=%d", postID))
@@ -81,6 +82,7 @@ func (s *AdminService) ReviewPost(postID int64, status, comment string, reviewer
 			publishIndexAction("delete", postID)
 		}
 		s.feedSvc.InvalidateCache()
+		InvalidateSearchCaches()
 		InvalidateAllConversationCaches()
 		upload.InvalidateAllImageVisibility()
 		s.writeAdminLog(reviewerID, "review_post", fmt.Sprintf("post_id=%d status=%s", postID, status))
@@ -127,6 +129,7 @@ func (s *AdminService) UpdateUserStatus(adminID, targetUserID int64, status int8
 		}
 		return err
 	}
+	InvalidateAllConversationCaches()
 	s.writeAdminLog(adminID, "update_user_status", fmt.Sprintf("user_id=%d status=%d", targetUserID, status))
 	return nil
 }

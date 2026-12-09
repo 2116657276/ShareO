@@ -6,11 +6,13 @@ import (
 	"context"
 	"io"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/zhoujianlin/ShareO/internal/model"
+	"github.com/zhoujianlin/ShareO/internal/repository"
 )
 
 type epochFakeHub struct {
@@ -129,12 +131,112 @@ func TestConversationListL1CacheHitEpochAndInvalidation(t *testing.T) {
 	if listCalls.Load() != 7 {
 		t.Fatalf("expected stale in-flight result not cached (2 calls), got listCalls = %d", listCalls.Load())
 	}
+	svc.Close()
+}
+
+func TestConversationCachePerUserGenCloseAndEmptyPreviews(t *testing.T) {
+	baseCount := registeredConversationCacheCount()
+	now := time.Now()
+	var listCalls atomic.Int32
+	var followedAtCalls atomic.Int32
+	repo := &countingChatRepo{
+		convs: []model.Conversation{
+			{ID: 1, DmKey: "1:2", CreatedAt: now, UpdatedAt: now},
+		},
+		members: map[int64][]model.ConversationMember{
+			1: {
+				{ID: 1, ConversationID: 1, UserID: 1, User: &model.User{ID: 1, Username: "alice", Bio: strings.Repeat("a", 600)}},
+				{ID: 2, ConversationID: 1, UserID: 2, User: &model.User{ID: 2, Username: "bob", Bio: strings.Repeat("b", 600)}},
+			},
+		},
+		onFollowedAt: func() { followedAtCalls.Add(1) },
+	}
+	hub := &epochFakeHub{online: map[int64]bool{}}
+	svc := NewChatService(repo, nil, hub)
+	if registeredConversationCacheCount() != baseCount+1 {
+		t.Fatalf("registry count = %d, want %d", registeredConversationCacheCount(), baseCount+1)
+	}
+
+	// Invalidate an UNRELATED user (user 99) while user 1's list is in flight -> user 1's fill MUST still succeed!
+	invalidateOtherOnce := true
+	repo.onList = func() {
+		listCalls.Add(1)
+		if invalidateOtherOnce {
+			invalidateOtherOnce = false
+			InvalidateConversationCache(99)
+		}
+	}
+	if _, _, err := svc.ListConversationsEncoded(context.Background(), 1); err != nil {
+		t.Fatalf("1st ListConversationsEncoded: %v", err)
+	}
+	if _, _, err := svc.ListConversationsEncoded(context.Background(), 1); err != nil {
+		t.Fatalf("2nd ListConversationsEncoded: %v", err)
+	}
+	if listCalls.Load() != 1 {
+		t.Fatalf("unrelated user invalidation aborted user 1 cache fill: listCalls = %d, want 1", listCalls.Load())
+	}
+
+	// Empty previews must NOT call GetFollowedAt.
+	followedAtCalls.Store(0)
+	empty, err := svc.buildConversationPreviews(context.Background(), 1, []repository.ConversationPreview{})
+	if err != nil {
+		t.Fatalf("buildConversationPreviews empty: %v", err)
+	}
+	if len(empty) != 0 {
+		t.Fatalf("expected 0 conversations, got %d", len(empty))
+	}
+	if followedAtCalls.Load() != 0 {
+		t.Fatalf("GetFollowedAt called %d times on empty previews, want 0", followedAtCalls.Load())
+	}
+
+	// Concurrent encodeConversationResponse with sync.Pool produces valid independent gzip buffers.
+	sample := []ConversationWithMeta{{
+		Conversation: model.Conversation{ID: 1, DmKey: "1:2", CreatedAt: now, UpdatedAt: now},
+		Members:      repo.members[1],
+	}}
+	var wg sync.WaitGroup
+	errs := make(chan error, 16)
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			j, gz, encErr := encodeConversationResponse(sample)
+			if encErr != nil || len(gz) == 0 {
+				errs <- encErr
+				return
+			}
+			gr, grErr := gzip.NewReader(bytes.NewReader(gz))
+			if grErr != nil {
+				errs <- grErr
+				return
+			}
+			out, rdErr := io.ReadAll(gr)
+			_ = gr.Close()
+			if rdErr != nil || !bytes.Equal(out, j) {
+				errs <- io.ErrUnexpectedEOF
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for e := range errs {
+		if e != nil {
+			t.Fatalf("concurrent encodeConversationResponse error: %v", e)
+		}
+	}
+
+	// Close unregisters cache from global registry.
+	svc.Close()
+	if registeredConversationCacheCount() != baseCount {
+		t.Fatalf("registry count after Close = %d, want %d", registeredConversationCacheCount(), baseCount)
+	}
 }
 
 type countingChatRepo struct {
-	onList  func()
-	convs   []model.Conversation
-	members map[int64][]model.ConversationMember
+	onList       func()
+	onFollowedAt func()
+	convs        []model.Conversation
+	members      map[int64][]model.ConversationMember
 }
 
 func (r *countingChatRepo) ValidateActiveUsers(context.Context, []int64) error { return nil }
@@ -151,6 +253,9 @@ func (r *countingChatRepo) ListConversations(context.Context, int64) ([]model.Co
 	return r.convs, nil
 }
 func (r *countingChatRepo) GetFollowedAt(context.Context, int64, []int64) (map[int64]time.Time, error) {
+	if r.onFollowedAt != nil {
+		r.onFollowedAt()
+	}
 	return map[int64]time.Time{}, nil
 }
 func (r *countingChatRepo) IsMember(context.Context, int64, int64) (bool, error) { return true, nil }

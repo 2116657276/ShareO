@@ -504,6 +504,8 @@ func TestMaterializedUnreadConsistencyAndDeadlockFreedom(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("SHAREO_USE_MATERIALIZED_UNREAD", "false")
+	ReloadMaterializedUnreadConfig()
+	t.Cleanup(ReloadMaterializedUnreadConfig)
 	legacyUnread, err := repo.GetUnreadCount(ctx, alice.ID)
 	if err != nil {
 		t.Fatal(err)

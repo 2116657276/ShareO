@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -61,8 +62,24 @@ type semanticPostSearcher interface {
 	Search(context.Context, string, int) ([]semanticPostCandidate, error)
 }
 
+var searchCacheGen atomic.Uint64
+
+// SearchCacheGeneration returns the current monotonic invalidation generation
+// shared by semantic post search and semantic image search AI result caches.
+func SearchCacheGeneration() uint64 {
+	return searchCacheGen.Load()
+}
+
+// InvalidateSearchCaches invalidates all in-process AI search result caches
+// (both semantic post search and semantic image search) and prevents any
+// concurrent in-flight AI search from writing stale results.
+func InvalidateSearchCaches() {
+	searchCacheGen.Add(1)
+}
+
 type semanticPostCacheEntry struct {
 	results   []semanticPostCandidate
+	gen       uint64
 	expiresAt time.Time
 }
 
@@ -90,20 +107,28 @@ func newHTTPSemanticPostSearcher() *httpSemanticPostSearcher {
 }
 
 func (s *httpSemanticPostSearcher) getCached(key string, now time.Time) ([]semanticPostCandidate, bool) {
+	currentGen := SearchCacheGeneration()
 	s.cacheMu.RLock()
 	entry, ok := s.cache[key]
 	s.cacheMu.RUnlock()
-	if !ok || !entry.expiresAt.After(now) {
+	if !ok || entry.gen != currentGen || !entry.expiresAt.After(now) {
 		return nil, false
 	}
 	return entry.results, true
 }
 
-func (s *httpSemanticPostSearcher) setCached(key string, results []semanticPostCandidate, now time.Time) {
+func (s *httpSemanticPostSearcher) setCachedIfUnchanged(expectedGen uint64, key string, results []semanticPostCandidate, now time.Time) {
+	if SearchCacheGeneration() != expectedGen {
+		return
+	}
 	s.cacheMu.Lock()
+	if SearchCacheGeneration() != expectedGen {
+		s.cacheMu.Unlock()
+		return
+	}
 	if len(s.cache) >= semanticSearchCacheMaxSize {
 		for k, v := range s.cache {
-			if !v.expiresAt.After(now) {
+			if v.gen != expectedGen || !v.expiresAt.After(now) {
 				delete(s.cache, k)
 			}
 		}
@@ -111,7 +136,7 @@ func (s *httpSemanticPostSearcher) setCached(key string, results []semanticPostC
 			s.cache = make(map[string]semanticPostCacheEntry, 64)
 		}
 	}
-	s.cache[key] = semanticPostCacheEntry{results: results, expiresAt: now.Add(semanticSearchCacheTTL)}
+	s.cache[key] = semanticPostCacheEntry{results: results, gen: expectedGen, expiresAt: now.Add(semanticSearchCacheTTL)}
 	s.cacheMu.Unlock()
 }
 
@@ -128,11 +153,12 @@ func (s *httpSemanticPostSearcher) Search(ctx context.Context, query string, lim
 		if cached, ok := s.getCached(cacheKey, time.Now()); ok {
 			return cached, nil
 		}
+		expectedGen := SearchCacheGeneration()
 		results, err := s.fetchRemote(context.WithoutCancel(ctx), query, limit)
 		if err != nil {
 			return nil, err
 		}
-		s.setCached(cacheKey, results, time.Now())
+		s.setCachedIfUnchanged(expectedGen, cacheKey, results, time.Now())
 		return results, nil
 	})
 	select {
@@ -233,6 +259,9 @@ func (s *hybridPostSearch) Search(ctx context.Context, query string, page, pageS
 	wg.Wait()
 
 	if keywordErr != nil && semanticErr != nil {
+		if errors.Is(semanticErr, ErrAISearchBusy) {
+			return nil, 0, fmt.Errorf("%w: %w", ErrPostSearchUnavailable, ErrAISearchBusy)
+		}
 		return nil, 0, ErrPostSearchUnavailable
 	}
 

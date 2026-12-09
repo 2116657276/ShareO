@@ -4,15 +4,30 @@ import (
 	"bytes"
 	"container/list"
 	"encoding/json"
+	"io"
 	"sync"
 
 	"github.com/klauspost/compress/gzip"
 )
 
 const (
-	defaultConvCacheMaxUsers = 2048
-	defaultConvCacheMaxBytes = 32 * 1024 * 1024 // 32 MiB
-	convCacheGzipThreshold   = 1024
+	defaultConvCacheMaxUsers    = 2048
+	defaultConvCacheMaxBytes    = 32 * 1024 * 1024 // 32 MiB
+	convCacheGzipThreshold      = 1024
+	convCacheMaxPooledBufCap    = 256 * 1024
+	convCacheMaxUserGenMapSize  = 16384
+)
+
+var (
+	convGzipBufPool = sync.Pool{
+		New: func() any { return new(bytes.Buffer) },
+	}
+	convGzipWriterPool = sync.Pool{
+		New: func() any {
+			w, _ := gzip.NewWriterLevel(io.Discard, gzip.BestSpeed)
+			return w
+		},
+	}
 )
 
 type cachedConvPayload struct {
@@ -28,7 +43,8 @@ type conversationListCache struct {
 	maxUsers int
 	maxBytes int
 	curBytes int
-	gen      uint64
+	allGen   uint64
+	userGen  map[int64]uint64
 	entries  map[int64]*list.Element
 	lru      *list.List
 }
@@ -43,6 +59,7 @@ func newConversationListCache(maxUsers, maxBytes int) *conversationListCache {
 	return &conversationListCache{
 		maxUsers: maxUsers,
 		maxBytes: maxBytes,
+		userGen:  make(map[int64]uint64, min(maxUsers, 256)),
 		entries:  make(map[int64]*list.Element, min(maxUsers, 256)),
 		lru:      list.New(),
 	}
@@ -64,29 +81,30 @@ func (c *conversationListCache) Get(userID int64, onlineEpoch uint64) (jsonBytes
 	return entry.jsonBytes, entry.gzipBytes, true
 }
 
-func (c *conversationListCache) Generation() uint64 {
+func (c *conversationListCache) GenerationForUser(userID int64) (allGen, userGen uint64) {
 	c.mu.Lock()
-	g := c.gen
+	allGen = c.allGen
+	userGen = c.userGen[userID]
 	c.mu.Unlock()
-	return g
+	return allGen, userGen
 }
 
 func (c *conversationListCache) Set(userID int64, onlineEpoch uint64, jsonBytes, gzipBytes []byte) {
-	c.set(userID, onlineEpoch, jsonBytes, gzipBytes, false, 0)
+	c.set(userID, onlineEpoch, jsonBytes, gzipBytes, false, 0, 0)
 }
 
-func (c *conversationListCache) SetIfUnchanged(expectedGen uint64, userID int64, onlineEpoch uint64, jsonBytes, gzipBytes []byte) {
-	c.set(userID, onlineEpoch, jsonBytes, gzipBytes, true, expectedGen)
+func (c *conversationListCache) SetIfUnchanged(expectedAllGen, expectedUserGen uint64, userID int64, onlineEpoch uint64, jsonBytes, gzipBytes []byte) {
+	c.set(userID, onlineEpoch, jsonBytes, gzipBytes, true, expectedAllGen, expectedUserGen)
 }
 
-func (c *conversationListCache) set(userID int64, onlineEpoch uint64, jsonBytes, gzipBytes []byte, checkGen bool, expectedGen uint64) {
+func (c *conversationListCache) set(userID int64, onlineEpoch uint64, jsonBytes, gzipBytes []byte, checkGen bool, expectedAllGen, expectedUserGen uint64) {
 	size := len(jsonBytes) + len(gzipBytes) + 128
 	if size > c.maxBytes {
 		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if checkGen && c.gen != expectedGen {
+	if checkGen && (c.allGen != expectedAllGen || c.userGen[userID] != expectedUserGen) {
 		return
 	}
 	if elem, exists := c.entries[userID]; exists {
@@ -114,8 +132,13 @@ func (c *conversationListCache) set(userID int64, onlineEpoch uint64, jsonBytes,
 func (c *conversationListCache) InvalidateUsers(userIDs ...int64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.gen++
+	if len(c.userGen) > convCacheMaxUserGenMapSize {
+		// Prevent unbounded userGen growth over very long uptime by bumping allGen.
+		c.allGen++
+		c.userGen = make(map[int64]uint64, min(c.maxUsers, 256))
+	}
 	for _, uid := range userIDs {
+		c.userGen[uid]++
 		if elem, exists := c.entries[uid]; exists {
 			c.removeElementLocked(elem)
 		}
@@ -125,7 +148,8 @@ func (c *conversationListCache) InvalidateUsers(userIDs ...int64) {
 func (c *conversationListCache) InvalidateAll() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.gen++
+	c.allGen++
+	c.userGen = make(map[int64]uint64, min(c.maxUsers, 256))
 	c.entries = make(map[int64]*list.Element, min(c.maxUsers, 256))
 	c.lru.Init()
 	c.curBytes = 0
@@ -156,14 +180,20 @@ func encodeConversationResponse(conversations []ConversationWithMeta) (jsonBytes
 		return nil, nil, err
 	}
 	if len(jsonBytes) >= convCacheGzipThreshold {
-		var buf bytes.Buffer
-		w, werr := gzip.NewWriterLevel(&buf, gzip.BestSpeed)
-		if werr == nil {
-			if _, werr = w.Write(jsonBytes); werr == nil {
-				if werr = w.Close(); werr == nil {
-					gzipBytes = buf.Bytes()
-				}
-			}
+		buf := convGzipBufPool.Get().(*bytes.Buffer)
+		buf.Reset()
+		w := convGzipWriterPool.Get().(*gzip.Writer)
+		w.Reset(buf)
+		_, werr := w.Write(jsonBytes)
+		cerr := w.Close()
+		w.Reset(io.Discard)
+		convGzipWriterPool.Put(w)
+		if werr == nil && cerr == nil {
+			gzipBytes = append([]byte(nil), buf.Bytes()...)
+		}
+		if buf.Cap() <= convCacheMaxPooledBufCap {
+			buf.Reset()
+			convGzipBufPool.Put(buf)
 		}
 	}
 	return jsonBytes, gzipBytes, nil
@@ -183,6 +213,22 @@ func registerConversationCache(c *conversationListCache) {
 	convCacheRegistryMu.Lock()
 	convCacheRegistry[c] = struct{}{}
 	convCacheRegistryMu.Unlock()
+}
+
+func unregisterConversationCache(c *conversationListCache) {
+	if c == nil {
+		return
+	}
+	convCacheRegistryMu.Lock()
+	delete(convCacheRegistry, c)
+	convCacheRegistryMu.Unlock()
+}
+
+func registeredConversationCacheCount() int {
+	convCacheRegistryMu.RLock()
+	n := len(convCacheRegistry)
+	convCacheRegistryMu.RUnlock()
+	return n
 }
 
 // InvalidateConversationCache invalidates cached conversation lists for specific users.

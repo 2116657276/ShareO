@@ -199,13 +199,15 @@ func ProcessAndUploadContext(ctx context.Context, reader io.Reader, size int64, 
 		})
 	}
 	if err := g.Wait(); err != nil {
-		// Original upload failed; clean up any variants that succeeded.
+		// Original upload failed; unconditionally remove any variant whose upload
+		// was attempted, because a concurrent PutObject may have committed on the
+		// server right as gctx canceled locally.
 		cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		_ = Client.RemoveObject(cleanupCtx, bucketName, origName, minioRemoveOpts())
-		if mediumUploaded {
+		if len(mediumBuf) > 0 {
 			_ = Client.RemoveObject(cleanupCtx, bucketName, mediumName, minioRemoveOpts())
 		}
-		if thumbUploaded {
+		if len(thumbBuf) > 0 {
 			_ = Client.RemoveObject(cleanupCtx, bucketName, thumbName, minioRemoveOpts())
 		}
 		cancel()

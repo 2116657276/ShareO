@@ -217,8 +217,14 @@ func (s *AuthService) ChangePassword(userID int64, oldPassword, newPassword stri
 // deletion remains a fast-path cleanup, while the database version is the
 // durable revocation source.
 func (s *AuthService) RevokeSessions(userID int64) error {
+	ctx := context.Background()
 	repository.RevokeLocalAuthUser(userID)
-	return s.userRepo.BumpSessionVersion(context.Background(), userID)
+	if err := s.userRepo.BumpSessionVersion(ctx, userID); err != nil {
+		return err
+	}
+	repository.RevokeLocalAuthUser(userID)
+	repository.PublishAuthRevoke(ctx, userID)
+	return nil
 }
 
 func IsAuthClientError(err error) bool {

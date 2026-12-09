@@ -2,11 +2,19 @@ package upload
 
 import (
 	"bytes"
+	"context"
 	"image"
 	"image/color"
 	"image/jpeg"
 	"image/png"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
 	"testing"
+
+	"github.com/minio/minio-go/v7"
+	"github.com/minio/minio-go/v7/pkg/credentials"
 )
 
 func TestSquareCrop_Horizontal(t *testing.T) {
@@ -201,5 +209,80 @@ func TestExtensionForContentType(t *testing.T) {
 		if got := extensionForContentType(contentType); got != want {
 			t.Fatalf("extensionForContentType(%q) = %q, want %q", contentType, got, want)
 		}
+	}
+}
+
+func TestProcessAndUploadCleansUpAttemptedVariantsWhenOriginalFails(t *testing.T) {
+	// Generate a >1200px JPEG so both mediumBuf and thumbBuf are produced.
+	img := image.NewRGBA(image.Rect(0, 0, 1400, 1400))
+	var jpegBuf bytes.Buffer
+	if err := jpeg.Encode(&jpegBuf, img, &jpeg.Options{Quality: 70}); err != nil {
+		t.Fatalf("encode jpeg: %v", err)
+	}
+
+	var mu sync.Mutex
+	deleted := make([]string, 0, 3)
+
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodPut:
+			// Fail original immediately; also return 500 for medium/thumb so
+			// mediumUploaded & thumbUploaded remain false — cleanup MUST STILL
+			// issue DELETE for all attempted variants.
+			w.WriteHeader(http.StatusInternalServerError)
+		case http.MethodDelete:
+			mu.Lock()
+			deleted = append(deleted, r.URL.Path)
+			mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	defer server.Close()
+
+	endpoint := strings.TrimPrefix(server.URL, "https://")
+	client, err := minio.New(endpoint, &minio.Options{
+		Creds:        credentials.NewStaticV4("ak", "sk", ""),
+		Secure:       true,
+		Region:       "us-east-1",
+		BucketLookup: minio.BucketLookupPath,
+		Transport:    server.Client().Transport,
+	})
+	if err != nil {
+		t.Fatalf("minio.New: %v", err)
+	}
+
+	prevClient, prevBucket, prevMax := Client, bucketName, maxSize
+	Client = client
+	bucketName = "shareo-test"
+	maxSize = 10 * 1024 * 1024
+	t.Cleanup(func() {
+		Client = prevClient
+		bucketName = prevBucket
+		maxSize = prevMax
+	})
+
+	_, err = ProcessAndUploadContext(context.Background(), bytes.NewReader(jpegBuf.Bytes()), int64(jpegBuf.Len()), "image/jpeg", "big.jpg")
+	if err == nil {
+		t.Fatal("expected ProcessAndUploadContext to fail when original PUT fails")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	var sawOrig, sawMed, sawThumb bool
+	for _, p := range deleted {
+		if strings.Contains(p, "/posts/original/") {
+			sawOrig = true
+		}
+		if strings.Contains(p, "/posts/medium/") {
+			sawMed = true
+		}
+		if strings.Contains(p, "/posts/thumb/") {
+			sawThumb = true
+		}
+	}
+	if !sawOrig || !sawMed || !sawThumb {
+		t.Fatalf("expected DELETE for original, medium, and thumb; got %v", deleted)
 	}
 }

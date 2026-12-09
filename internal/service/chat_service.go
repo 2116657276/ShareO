@@ -134,6 +134,13 @@ func NewChatService(repo ChatRepository, presence PresenceStore, hub MessageHub,
 	return svc
 }
 
+// Close releases global cache registry references held by this ChatService.
+func (s *ChatService) Close() {
+	if s != nil && s.convCache != nil {
+		unregisterConversationCache(s.convCache)
+	}
+}
+
 func chatError(kind error, message string) error { return fmt.Errorf("%w: %s", kind, message) }
 
 func (s *ChatService) EnsureDM(ctx context.Context, user1ID, user2ID int64) (*model.Conversation, error) {
@@ -383,20 +390,22 @@ func (s *ChatService) ListConversations(ctx context.Context, userID int64) ([]Co
 	for i := range result {
 		result[i].Online = peerOnline(result[i].Members, userID, onlineByUser)
 	}
-	followedAt, err := s.repo.GetFollowedAt(ctx, userID, peerIDs)
-	if err != nil {
-		return nil, err
-	}
-	for i := range result {
-		for _, member := range result[i].Members {
-			if member.UserID == userID {
-				continue
+	if len(peerIDs) > 0 {
+		followedAt, err := s.repo.GetFollowedAt(ctx, userID, peerIDs)
+		if err != nil {
+			return nil, err
+		}
+		for i := range result {
+			for _, member := range result[i].Members {
+				if member.UserID == userID {
+					continue
+				}
+				if timestamp, ok := followedAt[member.UserID]; ok {
+					followed := timestamp
+					result[i].FollowedAt = &followed
+				}
+				break
 			}
-			if timestamp, ok := followedAt[member.UserID]; ok {
-				followed := timestamp
-				result[i].FollowedAt = &followed
-			}
-			break
 		}
 	}
 	sortConversationPreviews(result)
@@ -404,6 +413,9 @@ func (s *ChatService) ListConversations(ctx context.Context, userID int64) ([]Co
 }
 
 func (s *ChatService) buildConversationPreviews(ctx context.Context, userID int64, previews []repository.ConversationPreview) ([]ConversationWithMeta, error) {
+	if len(previews) == 0 {
+		return []ConversationWithMeta{}, nil
+	}
 	result := make([]ConversationWithMeta, 0, len(previews))
 	peerIDs := make([]int64, 0, len(previews))
 	var lastMessages []model.Message
@@ -439,7 +451,7 @@ func (s *ChatService) buildConversationPreviews(ctx context.Context, userID int6
 	for i := range result {
 		result[i].Online = peerOnline(result[i].Members, userID, onlineByUser)
 	}
-	allHaveFollowedAt := len(previews) > 0
+	allHaveFollowedAt := true
 	for i, preview := range previews {
 		if !preview.HasFollowedAt {
 			allHaveFollowedAt = false
@@ -447,7 +459,7 @@ func (s *ChatService) buildConversationPreviews(ctx context.Context, userID int6
 		}
 		result[i].FollowedAt = preview.FollowedAt
 	}
-	if !allHaveFollowedAt {
+	if !allHaveFollowedAt && len(peerIDs) > 0 {
 		followedAt, err := s.repo.GetFollowedAt(ctx, userID, peerIDs)
 		if err != nil {
 			return nil, err
@@ -476,15 +488,16 @@ func (s *ChatService) ListConversationsEncoded(ctx context.Context, userID int64
 	epochHub, hasEpoch := s.hub.(OnlineEpochHub)
 	canCache := s.convCache != nil && hasEpoch && s.singleNodePresence
 	var (
-		epoch    uint64
-		cacheGen uint64
+		epoch   uint64
+		allGen  uint64
+		userGen uint64
 	)
 	if canCache {
 		epoch = epochHub.OnlineEpoch()
 		if j, gz, ok := s.convCache.Get(userID, epoch); ok {
 			return j, gz, nil
 		}
-		cacheGen = s.convCache.Generation()
+		allGen, userGen = s.convCache.GenerationForUser(userID)
 	}
 	conversations, err := s.ListConversations(ctx, userID)
 	if err != nil {
@@ -495,7 +508,7 @@ func (s *ChatService) ListConversationsEncoded(ctx context.Context, userID int64
 		return nil, nil, err
 	}
 	if canCache && epochHub.OnlineEpoch() == epoch {
-		s.convCache.SetIfUnchanged(cacheGen, userID, epoch, jsonBytes, gzipBytes)
+		s.convCache.SetIfUnchanged(allGen, userGen, userID, epoch, jsonBytes, gzipBytes)
 	}
 	return jsonBytes, gzipBytes, nil
 }

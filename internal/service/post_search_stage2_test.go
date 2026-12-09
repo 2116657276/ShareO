@@ -219,3 +219,78 @@ func TestHTTPSemanticPostSearcherCacheAndSingleflightBeforeGate(t *testing.T) {
 		t.Fatalf("cached search under saturated gate failed: res=%v err=%v", res, err)
 	}
 }
+
+func TestHTTPSemanticPostSearcherInvalidationPreventsStaleInFlightWrite(t *testing.T) {
+	var hits atomic.Int32
+	inFlight := make(chan struct{})
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := hits.Add(1)
+		if n == 1 {
+			close(inFlight)
+			<-release
+		}
+		_ = json.NewEncoder(w).Encode(semanticPostResponse{
+			Results: []semanticPostCandidate{{PostID: int64(100 + n), Score: 0.91}},
+		})
+	}))
+	defer srv.Close()
+
+	s := &httpSemanticPostSearcher{
+		client:    srv.Client(),
+		aiBaseURL: srv.URL,
+		cache:     make(map[string]semanticPostCacheEntry),
+	}
+
+	// Start request 1, invalidate while it is in flight, then let it finish.
+	done := make(chan error, 1)
+	go func() {
+		_, err := s.Search(context.Background(), "夜景", 20)
+		done <- err
+	}()
+	<-inFlight
+	InvalidateSearchCaches()
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatalf("1st search error: %v", err)
+	}
+
+	// Request 2 MUST NOT see the stale cached result from request 1.
+	res, err := s.Search(context.Background(), "夜景", 20)
+	if err != nil {
+		t.Fatalf("2nd search error: %v", err)
+	}
+	if hits.Load() != 2 {
+		t.Fatalf("hits = %d, want 2 (stale in-flight result must not be cached)", hits.Load())
+	}
+	if len(res) != 1 || res[0].PostID != 102 {
+		t.Fatalf("got res=%+v, want PostID=102", res)
+	}
+
+	// Subsequent invalidation evicts cached result too.
+	InvalidateSearchCaches()
+	res3, err := s.Search(context.Background(), "夜景", 20)
+	if err != nil || hits.Load() != 3 || len(res3) != 1 || res3[0].PostID != 103 {
+		t.Fatalf("post-invalidation search got hits=%d res=%+v err=%v", hits.Load(), res3, err)
+	}
+}
+
+func TestHybridPostSearchPreservesErrAISearchBusyWhenBothBranchesFail(t *testing.T) {
+	repo := &twoStageFakePostRepo{
+		keywordErr: errors.New("db error"),
+	}
+	searcher := &hybridPostSearch{
+		repo: repo,
+		semantic: funcSemanticSearcher(func(_ context.Context, _ string, _ int) ([]semanticPostCandidate, error) {
+			return nil, ErrAISearchBusy
+		}),
+		semanticThreshold: 0.54,
+	}
+	_, _, err := searcher.Search(context.Background(), "雪山", 1, 12)
+	if !errors.Is(err, ErrAISearchBusy) {
+		t.Fatalf("err = %v, want errors.Is(err, ErrAISearchBusy)", err)
+	}
+	if !errors.Is(err, ErrPostSearchUnavailable) {
+		t.Fatalf("err = %v, want errors.Is(err, ErrPostSearchUnavailable)", err)
+	}
+}

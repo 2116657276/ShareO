@@ -10,8 +10,10 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/redis/go-redis/v9"
 	"github.com/zhoujianlin/ShareO/internal/pkg/jwt"
 )
 
@@ -42,7 +44,17 @@ func loginCacheKey(userID int64) string {
 	return loginCacheKeyPrefix + strconv.FormatInt(userID, 10)
 }
 
-func authL1TTL() time.Duration {
+var (
+	authL1TTLNanos               atomic.Int64
+	authRevokeReconnectBaseDelay = 100 * time.Millisecond
+	authRevokeReconnectMaxDelay  = 5 * time.Second
+)
+
+func init() {
+	ReloadAuthL1TTL()
+}
+
+func parseAuthL1TTLFromEnv() time.Duration {
 	if raw := strings.TrimSpace(os.Getenv("SHAREO_AUTH_L1_TTL_SEC")); raw != "" {
 		if sec, err := strconv.Atoi(raw); err == nil {
 			if sec <= 0 {
@@ -58,6 +70,24 @@ func authL1TTL() time.Duration {
 		}
 	}
 	return defaultAuthL1TTL
+}
+
+// ReloadAuthL1TTL refreshes the cached L1 auth TTL from SHAREO_AUTH_L1_TTL_SEC.
+func ReloadAuthL1TTL() {
+	authL1TTLNanos.Store(int64(parseAuthL1TTLFromEnv()))
+}
+
+// SetAuthL1TTL overrides the in-process L1 auth TTL (primarily for tests).
+func SetAuthL1TTL(ttl time.Duration) {
+	if ttl <= 0 {
+		authL1TTLNanos.Store(0)
+		return
+	}
+	authL1TTLNanos.Store(int64(ttl))
+}
+
+func authL1TTL() time.Duration {
+	return time.Duration(authL1TTLNanos.Load())
 }
 
 type AuthL1Entry struct {
@@ -287,7 +317,8 @@ func ClearAuthL1Cache() {
 	defaultAuthL1.clear()
 }
 
-func publishAuthRevoke(ctx context.Context, userID int64) {
+// PublishAuthRevoke broadcasts a cross-instance auth revocation event for userID.
+func PublishAuthRevoke(ctx context.Context, userID int64) {
 	if RDB == nil || userID <= 0 {
 		return
 	}
@@ -300,29 +331,86 @@ func publishAuthRevoke(ctx context.Context, userID int64) {
 
 // StartAuthRevokeSubscriber listens on Redis Pub/Sub for cross-instance auth
 // revocations and evicts the affected user from the process-local L1 cache.
+// On connection drop it reconnects with exponential backoff until ctx is canceled,
+// clearing the local L1 cache after each reconnect to avoid serving stale tokens
+// whose revocation message might have been missed while disconnected.
 func StartAuthRevokeSubscriber(ctx context.Context) <-chan struct{} {
 	done := make(chan struct{})
-	if RDB == nil {
+	rdb := RDB
+	if rdb == nil {
 		close(done)
 		return done
 	}
+	baseDelay := authRevokeReconnectBaseDelay
+	if baseDelay <= 0 {
+		baseDelay = 100 * time.Millisecond
+	}
+	maxDelay := authRevokeReconnectMaxDelay
+	if maxDelay < baseDelay {
+		maxDelay = baseDelay
+	}
 	go func() {
 		defer close(done)
-		pubsub := RDB.Subscribe(ctx, authRevokeChannel)
-		defer func() { _ = pubsub.Close() }()
-		ch := pubsub.Channel()
+		backoff := baseDelay
+		connectedOnce := false
+
 		for {
-			select {
-			case <-ctx.Done():
+			if ctx.Err() != nil {
 				return
-			case msg, ok := <-ch:
-				if !ok {
+			}
+			pubsub := rdb.Subscribe(ctx, authRevokeChannel)
+			stopClose := context.AfterFunc(ctx, func() { _ = pubsub.Close() })
+			if _, err := pubsub.Receive(ctx); err != nil {
+				stopClose()
+				_ = pubsub.Close()
+				if ctx.Err() != nil {
 					return
 				}
-				if uid, err := strconv.ParseInt(strings.TrimSpace(msg.Payload), 10, 64); err == nil && uid > 0 {
-					RevokeLocalAuthUser(uid)
+				slog.Warn("auth revoke subscriber failed to subscribe; retrying", "err", err, "backoff", backoff)
+				timer := time.NewTimer(backoff)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return
+				case <-timer.C:
+				}
+				backoff = min(backoff*2, maxDelay)
+				continue
+			}
+
+			if connectedOnce {
+				// Reconnected after a drop: clear L1 so any revocation missed
+				// while disconnected cannot linger in local memory.
+				ClearAuthL1Cache()
+			}
+			connectedOnce = true
+			backoff = baseDelay
+
+			for {
+				rawMsg, err := pubsub.Receive(ctx)
+				if err != nil {
+					break
+				}
+				if msg, ok := rawMsg.(*redis.Message); ok {
+					if uid, parseErr := strconv.ParseInt(strings.TrimSpace(msg.Payload), 10, 64); parseErr == nil && uid > 0 {
+						RevokeLocalAuthUser(uid)
+					}
 				}
 			}
+			stopClose()
+			_ = pubsub.Close()
+			if ctx.Err() != nil {
+				return
+			}
+			slog.Warn("auth revoke subscriber disconnected; reconnecting", "backoff", backoff)
+			timer := time.NewTimer(backoff)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+			backoff = min(backoff*2, maxDelay)
 		}
 	}()
 	return done
@@ -330,6 +418,8 @@ func StartAuthRevokeSubscriber(ctx context.Context) <-chan struct{} {
 
 // CacheLoginToken stores the JWT token for a user in Redis with the given TTL.
 // This enables server-side login state tracking and allows forced logout.
+// Local L1 is cleared both before and after the Redis write so concurrent
+// in-flight authentications that read the previous token cannot repopulate L1.
 func CacheLoginToken(ctx context.Context, userID int64, token string, ttl time.Duration) error {
 	RevokeLocalAuthUser(userID)
 	if RDB == nil {
@@ -338,7 +428,8 @@ func CacheLoginToken(ctx context.Context, userID int64, token string, ttl time.D
 	if err := RDB.Set(ctx, loginCacheKey(userID), token, ttl).Err(); err != nil {
 		return fmt.Errorf("%w: %v", ErrSessionStoreUnavailable, err)
 	}
-	publishAuthRevoke(ctx, userID)
+	RevokeLocalAuthUser(userID)
+	PublishAuthRevoke(ctx, userID)
 	return nil
 }
 
@@ -356,8 +447,9 @@ func GetLoginToken(ctx context.Context, userID int64) (string, error) {
 }
 
 // DeleteLoginToken removes the login cache entry, effectively logging the user out.
-// Local L1 is always evicted immediately; if Redis deletion fails, the user is
-// marked force-PG so L1 cannot serve stale credentials.
+// Local L1 is evicted both before and after Redis deletion so concurrent reads
+// cannot repopulate stale tokens; if Redis deletion fails, the user is marked
+// force-PG so L1 cannot serve stale credentials.
 func DeleteLoginToken(ctx context.Context, userID int64) error {
 	RevokeLocalAuthUser(userID)
 	if RDB == nil {
@@ -368,7 +460,8 @@ func DeleteLoginToken(ctx context.Context, userID int64) error {
 		MarkAuthForcePG(userID, defaultForcePGWindow)
 		return fmt.Errorf("%w: %v", ErrSessionStoreUnavailable, err)
 	}
-	publishAuthRevoke(ctx, userID)
+	RevokeLocalAuthUser(userID)
+	PublishAuthRevoke(ctx, userID)
 	return nil
 }
 

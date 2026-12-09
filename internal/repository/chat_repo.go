@@ -8,6 +8,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -16,9 +17,26 @@ import (
 	"github.com/zhoujianlin/ShareO/internal/repository/sqlcgen"
 )
 
-func useMaterializedUnread() bool {
+var materializedUnreadEnabled atomic.Bool
+
+func init() {
+	ReloadMaterializedUnreadConfig()
+}
+
+// ReloadMaterializedUnreadConfig refreshes the cached materialized-unread toggle
+// from SHAREO_USE_MATERIALIZED_UNREAD (default true).
+func ReloadMaterializedUnreadConfig() {
 	v := strings.TrimSpace(os.Getenv("SHAREO_USE_MATERIALIZED_UNREAD"))
-	return !strings.EqualFold(v, "false") && v != "0"
+	materializedUnreadEnabled.Store(!strings.EqualFold(v, "false") && v != "0")
+}
+
+// SetMaterializedUnreadEnabled overrides the materialized-unread toggle (primarily for tests).
+func SetMaterializedUnreadEnabled(enabled bool) {
+	materializedUnreadEnabled.Store(enabled)
+}
+
+func useMaterializedUnread() bool {
+	return materializedUnreadEnabled.Load()
 }
 
 type ChatRepo struct {

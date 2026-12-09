@@ -97,6 +97,7 @@ func (s *PostService) Update(userID, postID int64, content string) (*model.Post,
 	}
 	publishIndexAction("delete", postID)
 	s.feedSvc.InvalidateCache()
+	InvalidateSearchCaches()
 	InvalidateAllConversationCaches()
 	upload.InvalidateAllImageVisibility()
 
@@ -119,6 +120,7 @@ func (s *PostService) Delete(userID, postID int64) error {
 	if err == nil {
 		publishIndexAction("delete", postID)
 		s.feedSvc.InvalidateCache()
+		InvalidateSearchCaches()
 		InvalidateAllConversationCaches()
 		upload.InvalidateAllImageVisibility()
 	}

@@ -45,6 +45,7 @@ const (
 
 type imageSearchCacheEntry struct {
 	results   []imageSearchAIResult
+	gen       uint64
 	expiresAt time.Time
 }
 
@@ -100,23 +101,31 @@ func imageSearchScoreThreshold() float64 {
 }
 
 func (h *ImageSearchHandler) getCachedAIResults(key string, now time.Time) ([]imageSearchAIResult, bool) {
+	currentGen := service.SearchCacheGeneration()
 	h.cacheMu.RLock()
 	entry, ok := h.cache[key]
 	h.cacheMu.RUnlock()
-	if !ok || !entry.expiresAt.After(now) {
+	if !ok || entry.gen != currentGen || !entry.expiresAt.After(now) {
 		return nil, false
 	}
 	return entry.results, true
 }
 
-func (h *ImageSearchHandler) setCachedAIResults(key string, results []imageSearchAIResult, now time.Time) {
+func (h *ImageSearchHandler) setCachedAIResultsIfUnchanged(expectedGen uint64, key string, results []imageSearchAIResult, now time.Time) {
+	if service.SearchCacheGeneration() != expectedGen {
+		return
+	}
 	h.cacheMu.Lock()
+	if service.SearchCacheGeneration() != expectedGen {
+		h.cacheMu.Unlock()
+		return
+	}
 	if h.cache == nil {
 		h.cache = make(map[string]imageSearchCacheEntry, 64)
 	}
 	if len(h.cache) >= imageSearchCacheMaxEntries {
 		for k, v := range h.cache {
-			if !v.expiresAt.After(now) {
+			if v.gen != expectedGen || !v.expiresAt.After(now) {
 				delete(h.cache, k)
 			}
 		}
@@ -124,7 +133,7 @@ func (h *ImageSearchHandler) setCachedAIResults(key string, results []imageSearc
 			h.cache = make(map[string]imageSearchCacheEntry, 64)
 		}
 	}
-	h.cache[key] = imageSearchCacheEntry{results: results, expiresAt: now.Add(imageSearchCacheTTL)}
+	h.cache[key] = imageSearchCacheEntry{results: results, gen: expectedGen, expiresAt: now.Add(imageSearchCacheTTL)}
 	h.cacheMu.Unlock()
 }
 
@@ -139,6 +148,7 @@ func (h *ImageSearchHandler) queryAIService(ctx context.Context, query string, l
 		if cached, ok := h.getCachedAIResults(cacheKey, time.Now()); ok {
 			return cached, nil
 		}
+		expectedGen := service.SearchCacheGeneration()
 		release, ok := service.TryAcquireAISearchSlot()
 		if !ok {
 			return nil, service.ErrAISearchBusy
@@ -169,7 +179,7 @@ func (h *ImageSearchHandler) queryAIService(ctx context.Context, query string, l
 		if err := json.NewDecoder(resp.Body).Decode(&ai); err != nil {
 			return nil, errors.New("invalid semantic image search response")
 		}
-		h.setCachedAIResults(cacheKey, ai.Results, time.Now())
+		h.setCachedAIResultsIfUnchanged(expectedGen, cacheKey, ai.Results, time.Now())
 		return ai.Results, nil
 	})
 	select {
