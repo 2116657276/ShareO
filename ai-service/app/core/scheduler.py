@@ -109,19 +109,39 @@ class FairInferenceScheduler:
         self._pending_bytes = max(0, self._pending_bytes - payload_bytes)
         self._wake_next()
 
+    async def drain(self, timeout: float | None = None) -> None:
+        """Wait for active (including caller-cancelled) inference threads to exit."""
+        deadline = None if timeout is None else time.monotonic() + max(0.0, float(timeout))
+        while True:
+            pending = [t for t in self._running_tasks if not t.done()]
+            if not pending:
+                return
+            if deadline is None:
+                await asyncio.gather(*pending, return_exceptions=True)
+            else:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return
+                _, still_running = await asyncio.wait(pending, timeout=remaining)
+                if still_running:
+                    return
+
     async def run(
         self,
         fn: Callable[..., T],
         *args: Any,
         priority: PriorityClass = "online",
         payload_bytes: int = 0,
+        allow_oversize_when_idle: bool = False,
     ) -> T:
         size = max(0, int(payload_bytes))
+        is_idle = self._active_exec == 0 and self._pending_bytes == 0 and not self._waiters
         if size > self.max_pending_bytes:
-            raise SchedulerOverloadedError(
-                f"payload_bytes={size} exceeds max_pending_bytes={self.max_pending_bytes}"
-            )
-        if self._pending_bytes + size > self.max_pending_bytes:
+            if not (allow_oversize_when_idle and is_idle):
+                raise SchedulerOverloadedError(
+                    f"payload_bytes={size} exceeds max_pending_bytes={self.max_pending_bytes}"
+                )
+        elif self._pending_bytes + size > self.max_pending_bytes:
             raise SchedulerOverloadedError("inference pending byte budget exhausted")
 
         # Fast path: execution slot immediately available and no one waiting.

@@ -19,7 +19,11 @@ type InternalHandler struct {
 	chatSvc  *service.ChatService
 }
 
-const agentEvalIsolatedHeader = "X-ShareO-Agent-Eval-Isolated"
+const (
+	agentEvalIsolatedHeader = "X-ShareO-Agent-Eval-Isolated"
+	retryReasonHeader       = "X-ShareO-Retry-Reason"
+	retryReasonOrderPending = "order_pending"
+)
 
 func NewInternalHandler(postRepo *repository.PostRepo, chatServices ...*service.ChatService) *InternalHandler {
 	if postRepo == nil {
@@ -143,7 +147,8 @@ func (h *InternalHandler) BotTask(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		if errors.Is(err, service.ErrBotTaskOrderPending) {
-			response.Error(w, http.StatusServiceUnavailable, response.ErrCodeInternal, "前序 Bot 消息仍在处理中")
+			w.Header().Set(retryReasonHeader, retryReasonOrderPending)
+			response.Error(w, http.StatusConflict, response.ErrCodeConflict, "前序 Bot 消息仍在处理中")
 			return
 		}
 		handleChatError(w, err)
@@ -175,7 +180,8 @@ func (h *InternalHandler) BotReply(w http.ResponseWriter, r *http.Request) {
 	)
 	if err != nil {
 		if errors.Is(err, service.ErrBotTaskOrderPending) {
-			response.Error(w, http.StatusServiceUnavailable, response.ErrCodeInternal, "前序 Bot 消息仍在处理中")
+			w.Header().Set(retryReasonHeader, retryReasonOrderPending)
+			response.Error(w, http.StatusConflict, response.ErrCodeConflict, "前序 Bot 消息仍在处理中")
 			return
 		}
 		handleChatError(w, err)

@@ -38,6 +38,34 @@ def preferred_medium_image_url(image_url: str) -> str | None:
     return None
 
 
+def _split_raw_batch_by_budget(raw_batch: list[bytes], max_bytes: int) -> list[list[bytes]]:
+    """Split a micro-batch so multi-image batches stay within max_bytes.
+
+    If an individual image exceeds max_bytes, isolate it as a single-item batch
+    so the scheduler can admit it when the queue is idle.
+    """
+    if len(raw_batch) <= 1 or sum(len(item) for item in raw_batch) <= max_bytes:
+        return [raw_batch]
+    sub_batches: list[list[bytes]] = []
+    current: list[bytes] = []
+    current_bytes = 0
+    for item in raw_batch:
+        item_len = len(item)
+        if current and current_bytes + item_len > max_bytes:
+            sub_batches.append(current)
+            current = []
+            current_bytes = 0
+        current.append(item)
+        current_bytes += item_len
+        if current_bytes >= max_bytes:
+            sub_batches.append(current)
+            current = []
+            current_bytes = 0
+    if current:
+        sub_batches.append(current)
+    return sub_batches
+
+
 def decode_image_for_indexing(raw: bytes) -> Image.Image:
     """Decode raw image bytes to RGB, using libjpeg DCT draft scaling for JPEGs."""
     with Image.open(BytesIO(raw)) as source:
@@ -157,19 +185,25 @@ class ImageIndexer:
                 else:
                     prefetch_task = None
 
-                batch_bytes = sum(len(item) for item in raw_batch)
                 if self.scheduler is not None:
-                    batch_vectors = await self.scheduler.run(
-                        self._decode_and_encode_raw_batch,
-                        raw_batch,
-                        priority="background",
-                        payload_bytes=batch_bytes,
+                    sub_batches = _split_raw_batch_by_budget(
+                        raw_batch, self.scheduler.max_pending_bytes
                     )
+                    for sub_batch in sub_batches:
+                        sub_bytes = sum(len(item) for item in sub_batch)
+                        batch_vectors = await self.scheduler.run(
+                            self._decode_and_encode_raw_batch,
+                            sub_batch,
+                            priority="background",
+                            payload_bytes=sub_bytes,
+                            allow_oversize_when_idle=(len(sub_batch) == 1),
+                        )
+                        vectors.extend(batch_vectors)
                 else:
                     batch_vectors = await asyncio.to_thread(
                         self._decode_and_encode_raw_batch, raw_batch
                     )
-                vectors.extend(batch_vectors)
+                    vectors.extend(batch_vectors)
         finally:
             if prefetch_task is not None:
                 if not prefetch_task.done():

@@ -15,6 +15,10 @@ logger = logging.getLogger(__name__)
 
 Handler = Callable[[str, dict[str, Any]], Awaitable[None]]
 
+
+class DeferTaskError(Exception):
+    """Raised when a message must remain pending without counting as a failure."""
+
 OWNERSHIP_RENEW_SCRIPT = """
 local pending = redis.call('XPENDING', KEYS[1], KEYS[2], ARGV[1], ARGV[1], 1)
 if #pending == 0 or pending[1][2] ~= ARGV[2] then
@@ -64,6 +68,7 @@ class StreamConsumer:
         partition_key: str | None = None,
         max_inflight_per_partition: int = 1,
         drain_timeout_seconds: float = 10.0,
+        max_queued_per_partition: int | None = None,
     ):
         if batch_size < 1:
             raise ValueError("batch_size must be positive")
@@ -71,6 +76,8 @@ class StreamConsumer:
             raise ValueError("max_concurrency must be positive")
         if max_inflight_per_partition < 1:
             raise ValueError("max_inflight_per_partition must be positive")
+        if max_queued_per_partition is not None and max_queued_per_partition < 1:
+            raise ValueError("max_queued_per_partition must be positive")
         if ownership_heartbeat_ms is not None and ownership_heartbeat_ms < 1:
             raise ValueError("ownership_heartbeat_ms must be positive")
         if ownership_heartbeat_ms is not None and ownership_heartbeat_ms >= min_idle_time_ms:
@@ -88,6 +95,11 @@ class StreamConsumer:
         self.max_concurrency = max_concurrency
         self.partition_key = partition_key
         self.max_inflight_per_partition = max_inflight_per_partition
+        self.max_queued_per_partition = (
+            max_queued_per_partition
+            if max_queued_per_partition is not None
+            else max(16, max_concurrency * 4)
+        )
         self.drain_timeout_seconds = max(0.0, float(drain_timeout_seconds))
         self._running = False
         self._stop_event: asyncio.Event | None = None
@@ -96,6 +108,7 @@ class StreamConsumer:
         self._partition_sems: dict[str, asyncio.Semaphore] = {}
         self._partition_refs: dict[str, int] = {}
         self._partition_tails: dict[str, asyncio.Event] = {}
+        self._partition_queued: dict[str, int] = {}
 
     async def ensure_group(self):
         """Create the consumer group if it does not exist."""
@@ -178,6 +191,40 @@ class StreamConsumer:
         else:
             self._partition_refs[key] = refs
 
+    def _decrement_partition_queued(self, key: str) -> None:
+        remaining = self._partition_queued.get(key, 0) - 1
+        if remaining <= 0:
+            self._partition_queued.pop(key, None)
+        else:
+            self._partition_queued[key] = remaining
+
+    async def _wait_event_or_stop(self, event: asyncio.Event) -> bool:
+        """Wait for an event, returning False immediately if stop() is signalled."""
+        if self._stop_event is None:
+            await event.wait()
+            return True
+        if not self._running or self._stop_event.is_set():
+            return False
+        if event.is_set():
+            return True
+        wait_task = asyncio.create_task(event.wait())
+        stop_task = asyncio.create_task(self._stop_event.wait())
+        try:
+            done, pending = await asyncio.wait(
+                {wait_task, stop_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+            return wait_task in done and self._running
+        except BaseException:
+            for task in (wait_task, stop_task):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(wait_task, stop_task, return_exceptions=True)
+            raise
+
     async def _process_message(
         self,
         handler: Handler,
@@ -186,9 +233,14 @@ class StreamConsumer:
         *,
         prev_partition_done: asyncio.Event | None = None,
         my_partition_done: asyncio.Event | None = None,
+        slots: asyncio.Semaphore | None = None,
+        has_exec_slot: bool = True,
+        track_partition_queue: bool = False,
     ):
         ownership_lost = asyncio.Event()
         heartbeat_task: asyncio.Task | None = None
+        acquired_slot = slots is not None and has_exec_slot
+        acquired_partition_sem = False
         partition_val = (
             str(fields.get(self.partition_key))
             if self.partition_key and fields.get(self.partition_key) is not None
@@ -224,92 +276,111 @@ class StreamConsumer:
                 )
 
             if prev_partition_done is not None:
-                await prev_partition_done.wait()
-                if not self._running:
+                if not await self._wait_event_or_stop(prev_partition_done):
                     return
             if partition_sem is not None:
-                await partition_sem.acquire()
+                if not await self._acquire_slot_or_stop(partition_sem):
+                    return
+                acquired_partition_sem = True
+            if slots is not None and not acquired_slot:
+                if not await self._acquire_slot_or_stop(slots):
+                    return
+                acquired_slot = True
+
+            if ownership_lost.is_set():
+                logger.warning(
+                    "skipping execution after ownership loss stream=%s id=%s",
+                    self.stream,
+                    msg_id,
+                )
+                return
             try:
+                await handler(msg_id, fields)
+            except asyncio.CancelledError:
+                # Unfinished task on shutdown: DO NOT ACK so it can be reclaimed.
+                raise
+            except DeferTaskError as exc:
+                # Deferred (e.g. predecessor task still pending): keep pending
+                # without counting toward failure retries or dead-lettering.
+                logger.info(
+                    "message deferred; remains pending without retry penalty "
+                    "stream=%s id=%s reason=%s",
+                    self.stream,
+                    msg_id,
+                    exc,
+                )
+                return
+            except Exception:
                 if ownership_lost.is_set():
                     logger.warning(
-                        "skipping execution after ownership loss stream=%s id=%s",
+                        "discarding failed result after ownership loss stream=%s id=%s",
                         self.stream,
                         msg_id,
                     )
                     return
-                try:
-                    await handler(msg_id, fields)
-                except asyncio.CancelledError:
-                    # Unfinished task on shutdown: DO NOT ACK so it can be reclaimed.
-                    raise
-                except Exception:
-                    if ownership_lost.is_set():
-                        logger.warning(
-                            "discarding failed result after ownership loss stream=%s id=%s",
-                            self.stream,
-                            msg_id,
-                        )
-                        return
-                    attempts = await self._delivery_count(msg_id)
-                    if self.max_retries is not None and attempts >= self.max_retries + 1:
-                        if self.dead_letter_handler is not None:
-                            try:
-                                await self.dead_letter_handler(msg_id, fields)
-                            except Exception:
-                                logger.exception(
-                                    "dead-letter handler failed; message remains pending "
-                                    "stream=%s id=%s",
-                                    self.stream,
-                                    msg_id,
-                                )
-                                return
-                        if ownership_lost.is_set():
-                            logger.warning(
-                                "skipping ACK after ownership loss stream=%s id=%s",
+                attempts = await self._delivery_count(msg_id)
+                if self.max_retries is not None and attempts >= self.max_retries + 1:
+                    if self.dead_letter_handler is not None:
+                        try:
+                            await self.dead_letter_handler(msg_id, fields)
+                        except Exception:
+                            logger.exception(
+                                "dead-letter handler failed; message remains pending "
+                                "stream=%s id=%s",
                                 self.stream,
                                 msg_id,
                             )
                             return
-                        logger.exception(
-                            "dropping message after retries stream=%s id=%s attempts=%d fields=%r",
+                    if ownership_lost.is_set():
+                        logger.warning(
+                            "skipping ACK after ownership loss stream=%s id=%s",
                             self.stream,
                             msg_id,
-                            attempts,
-                            fields,
                         )
-                        if not await self._ack_if_owned(msg_id):
-                            logger.warning(
-                                "message ownership changed before ACK stream=%s id=%s",
-                                self.stream,
-                                msg_id,
-                            )
-                    else:
-                        logger.exception(
-                            "message remains pending stream=%s id=%s attempts=%d",
+                        return
+                    logger.exception(
+                        "dropping message after retries stream=%s id=%s attempts=%d fields=%r",
+                        self.stream,
+                        msg_id,
+                        attempts,
+                        fields,
+                    )
+                    if not await self._ack_if_owned(msg_id):
+                        logger.warning(
+                            "message ownership changed before ACK stream=%s id=%s",
                             self.stream,
                             msg_id,
-                            attempts,
                         )
-                    return
-                if ownership_lost.is_set():
-                    logger.warning(
-                        "skipping ACK after ownership loss stream=%s id=%s",
+                else:
+                    logger.exception(
+                        "message remains pending stream=%s id=%s attempts=%d",
                         self.stream,
                         msg_id,
+                        attempts,
                     )
-                    return
-                if not await self._ack_if_owned(msg_id):
-                    logger.warning(
-                        "message ownership changed before ACK stream=%s id=%s",
-                        self.stream,
-                        msg_id,
-                    )
-            finally:
-                if partition_sem is not None:
-                    partition_sem.release()
+                return
+            if ownership_lost.is_set():
+                logger.warning(
+                    "skipping ACK after ownership loss stream=%s id=%s",
+                    self.stream,
+                    msg_id,
+                )
+                return
+            if not await self._ack_if_owned(msg_id):
+                logger.warning(
+                    "message ownership changed before ACK stream=%s id=%s",
+                    self.stream,
+                    msg_id,
+                )
         finally:
+            if acquired_slot and slots is not None:
+                slots.release()
+            if acquired_partition_sem and partition_sem is not None:
+                partition_sem.release()
             if partition_sem is not None and partition_val is not None:
                 self._release_partition_ref(partition_val)
+            if track_partition_queue and partition_val is not None:
+                self._decrement_partition_queued(partition_val)
             if my_partition_done is not None:
                 my_partition_done.set()
                 if (
@@ -330,56 +401,116 @@ class StreamConsumer:
     ) -> None:
         prev_done: asyncio.Event | None = None
         my_done: asyncio.Event | None = None
-        if (
-            self.partition_key
-            and self.max_inflight_per_partition == 1
-            and fields.get(self.partition_key) is not None
-        ):
-            partition_val = str(fields[self.partition_key])
-            prev_done = self._partition_tails.get(partition_val)
-            my_done = asyncio.Event()
-            self._partition_tails[partition_val] = my_done
+        has_exec_slot = True
+        track_partition_queue = False
+        partition_val = (
+            str(fields[self.partition_key])
+            if self.partition_key and fields.get(self.partition_key) is not None
+            else None
+        )
+        if partition_val is not None:
+            queued = self._partition_queued.get(partition_val, 0)
+            if self.max_inflight_per_partition == 1:
+                prev_done = self._partition_tails.get(partition_val)
+                if prev_done is not None:
+                    # Same-partition queued message must NOT hold a global execution
+                    # slot while waiting behind its predecessor.
+                    slots.release()
+                    has_exec_slot = False
+                    if queued >= self.max_queued_per_partition:
+                        logger.warning(
+                            "partition queue full; deferring message to PEL "
+                            "stream=%s id=%s partition=%s queued=%d",
+                            self.stream,
+                            msg_id,
+                            partition_val,
+                            queued,
+                        )
+                        return
+                my_done = asyncio.Event()
+                self._partition_tails[partition_val] = my_done
+                self._partition_queued[partition_val] = queued + 1
+                track_partition_queue = True
+            else:
+                if queued >= self.max_inflight_per_partition:
+                    slots.release()
+                    has_exec_slot = False
+                    if queued >= self.max_queued_per_partition:
+                        logger.warning(
+                            "partition queue full; deferring message to PEL "
+                            "stream=%s id=%s partition=%s queued=%d",
+                            self.stream,
+                            msg_id,
+                            partition_val,
+                            queued,
+                        )
+                        return
+                self._partition_queued[partition_val] = queued + 1
+                track_partition_queue = True
 
-        async def runner() -> None:
-            try:
-                await self._process_message(
-                    handler,
-                    msg_id,
-                    fields,
-                    prev_partition_done=prev_done,
-                    my_partition_done=my_done,
-                )
-            finally:
-                slots.release()
-
-        task = asyncio.create_task(runner(), name=f"stream-worker:{self.stream}:{msg_id}")
+        task = asyncio.create_task(
+            self._process_message(
+                handler,
+                msg_id,
+                fields,
+                prev_partition_done=prev_done,
+                my_partition_done=my_done,
+                slots=slots,
+                has_exec_slot=has_exec_slot,
+                track_partition_queue=track_partition_queue,
+            ),
+            name=f"stream-worker:{self.stream}:{msg_id}",
+        )
         self._in_flight.add(task)
         task.add_done_callback(self._in_flight.discard)
 
+    @staticmethod
+    def _decode_stream_id(raw_id: Any) -> str:
+        if isinstance(raw_id, bytes):
+            return raw_id.decode("utf-8")
+        return str(raw_id or "")
+
     async def reclaim_pending(self, handler: Handler):
-        """Claim idle pending messages and process the claimed payloads immediately."""
+        """Claim idle pending messages using xautoclaim cursor advancement."""
+        seen_cursors: set[str] = set()
+        start_id = "0-0"
         if self.max_concurrency == 1:
-            claimed = await self.redis.xautoclaim(
-                self.stream,
-                self.group,
-                self.consumer,
-                min_idle_time=self.min_idle_time_ms,
-                start_id="0-0",
-                count=self.batch_size,
-            )
-            messages = claimed[1]
-            if messages:
-                logger.info("auto-claimed %d pending messages from %s", len(messages), self.stream)
-            for msg_id, fields in messages:
-                await self._process_message(handler, msg_id, fields)
+            while self._running or self._stop_event is None:
+                claimed = await self.redis.xautoclaim(
+                    self.stream,
+                    self.group,
+                    self.consumer,
+                    min_idle_time=self.min_idle_time_ms,
+                    start_id=start_id,
+                    count=self.batch_size,
+                )
+                next_start_id = self._decode_stream_id(claimed[0])
+                messages = claimed[1]
+                if messages:
+                    logger.info(
+                        "auto-claimed %d pending messages from %s", len(messages), self.stream
+                    )
+                for msg_id, fields in messages:
+                    await self._process_message(handler, msg_id, fields)
+                if (
+                    not next_start_id
+                    or next_start_id == "0-0"
+                    or next_start_id == start_id
+                    or next_start_id in seen_cursors
+                ):
+                    break
+                seen_cursors.add(start_id)
+                start_id = next_start_id
             return
 
-        # Concurrent mode: acquire a slot BEFORE claiming each pending message.
+        # Concurrent mode: acquire a slot BEFORE claiming each pending message
+        # and advance start_id via next_start_id so a deferred head never blocks
+        # subsequent idle pending entries.
         slots = self._slots
         if slots is None:
             slots = asyncio.Semaphore(self.max_concurrency)
             self._slots = slots
-        while self._running:
+        while self._running or self._stop_event is None:
             if slots.locked():
                 break
             await slots.acquire()
@@ -389,19 +520,29 @@ class StreamConsumer:
                     self.group,
                     self.consumer,
                     min_idle_time=self.min_idle_time_ms,
-                    start_id="0-0",
+                    start_id=start_id,
                     count=1,
                 )
             except Exception:
                 slots.release()
                 raise
+            next_start_id = self._decode_stream_id(claimed[0])
             messages = claimed[1]
-            if not messages:
+            if messages:
+                msg_id, fields = messages[0]
+                logger.info("auto-claimed pending message id=%s from %s", msg_id, self.stream)
+                self._spawn_with_slot(handler, msg_id, fields, slots)
+            else:
                 slots.release()
+            if (
+                not next_start_id
+                or next_start_id == "0-0"
+                or next_start_id == start_id
+                or next_start_id in seen_cursors
+            ):
                 break
-            msg_id, fields = messages[0]
-            logger.info("auto-claimed pending message id=%s from %s", msg_id, self.stream)
-            self._spawn_with_slot(handler, msg_id, fields, slots)
+            seen_cursors.add(start_id)
+            start_id = next_start_id
 
     async def _drain_in_flight(self) -> None:
         if not self._in_flight:
@@ -424,16 +565,13 @@ class StreamConsumer:
 
     async def _acquire_slot_or_stop(self, slots: asyncio.Semaphore) -> bool:
         """Acquire a concurrency slot, returning False immediately if stop() is signalled."""
+        stop_event = self._stop_event
+        if stop_event is None:
+            await slots.acquire()
+            return True
         if not self._running:
             return False
         if not slots.locked():
-            await slots.acquire()
-            if not self._running:
-                slots.release()
-                return False
-            return True
-        stop_event = self._stop_event
-        if stop_event is None:
             await slots.acquire()
             if not self._running:
                 slots.release()

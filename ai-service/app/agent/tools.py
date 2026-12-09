@@ -10,6 +10,7 @@ import httpx
 
 from app.config import settings
 from app.core.embedding import ImageEmbedder, run_embedding
+from app.core.scheduler import FairInferenceScheduler
 from app.core.vectorstore import ImageVectorStore
 from app.rag.embedding import TextEmbedder
 from app.rag.vectorstore import TextVectorStore
@@ -119,6 +120,7 @@ class AgentToolRuntime:
         image_vector_store: ImageVectorStore,
         go_base_url: str | None = None,
         internal_token: str | None = None,
+        scheduler: FairInferenceScheduler | None = None,
     ) -> None:
         self.http = http
         self.text_embedder = text_embedder
@@ -129,6 +131,7 @@ class AgentToolRuntime:
         self.internal_token = (
             internal_token if internal_token is not None else settings.internal_token
         )
+        self.scheduler = scheduler
 
     @property
     def headers(self) -> dict[str, str]:
@@ -197,7 +200,16 @@ class AgentToolRuntime:
     async def _semantic_search(self, args: dict[str, Any]) -> ToolExecution:
         query, limit = self._query(args)
         embedding_started = time.perf_counter()
-        vector = await asyncio.to_thread(run_embedding, self.text_embedder.embed_query, query)
+        if self.scheduler is not None:
+            vector = await self.scheduler.run(
+                run_embedding,
+                self.text_embedder.embed_query,
+                query,
+                priority="online",
+                payload_bytes=len(query.encode("utf-8")),
+            )
+        else:
+            vector = await asyncio.to_thread(run_embedding, self.text_embedder.embed_query, query)
         embedding_ms = (time.perf_counter() - embedding_started) * 1000
         retrieval_started = time.perf_counter()
         candidates = await self.text_vector_store.search(
@@ -301,7 +313,16 @@ class AgentToolRuntime:
         query, limit = self._query(args)
         limit = min(limit, 8)
         embedding_started = time.perf_counter()
-        vector = await asyncio.to_thread(run_embedding, self.image_embedder.encode_text, query)
+        if self.scheduler is not None:
+            vector = await self.scheduler.run(
+                run_embedding,
+                self.image_embedder.encode_text,
+                query,
+                priority="online",
+                payload_bytes=len(query.encode("utf-8")),
+            )
+        else:
+            vector = await asyncio.to_thread(run_embedding, self.image_embedder.encode_text, query)
         embedding_ms = (time.perf_counter() - embedding_started) * 1000
         retrieval_started = time.perf_counter()
         candidates = await self.image_vector_store.search(

@@ -77,6 +77,29 @@ def _resolve_onnx_text_bundle(
     )
 
 
+def _resolve_manifest_revision(
+    artifact_dir: str | None,
+    cache_dir: str | None,
+    model_name: str,
+) -> str | None:
+    """Lightly locate the text bundle and hash manifest.json without loading ONNX."""
+    try:
+        root, _, _ = _resolve_onnx_text_bundle(
+            artifact_dir=artifact_dir or None,
+            cache_dir=cache_dir or None,
+            model_name=model_name,
+        )
+    except FileNotFoundError:
+        return None
+    manifest_path = root / "manifest.json"
+    if not manifest_path.is_file():
+        return None
+    try:
+        return hashlib.sha256(manifest_path.read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
 def _verify_text_manifest(root: Path) -> str | None:
     """Verify sha256 checksums if manifest.json is present in the bundle directory."""
     manifest_path = root / "manifest.json"
@@ -207,11 +230,19 @@ class TextEmbedder:
         query_cache: QueryEmbeddingCache | None = None,
     ) -> None:
         self.model_name = model_name or settings.text_embedding_model
-        self.revision = model_revision or self.model_name
         self.artifact_dir = artifact_dir if artifact_dir is not None else settings.text_artifact_dir
         configured_cache = settings.text_model_cache_dir or settings.model_cache_dir
         self.cache_dir = cache_dir if cache_dir is not None else configured_cache
         self._model_factory = model_factory
+        if model_revision:
+            self.revision = model_revision
+        elif model_factory is None:
+            self.revision = (
+                _resolve_manifest_revision(self.artifact_dir, self.cache_dir, self.model_name)
+                or self.model_name
+            )
+        else:
+            self.revision = self.model_name
         self._batch_size = batch_size
         self._query_cache = query_cache if query_cache is not None else default_query_cache
         self._model: Any = None
@@ -256,8 +287,6 @@ class TextEmbedder:
                         cache_dir=self.cache_dir or None,
                         threads=threads,
                     )
-                    if model.manifest_revision and self.revision == self.model_name:
-                        self.revision = model.manifest_revision
                     self._model = model
                 self._state = "ready"
                 logger.info(

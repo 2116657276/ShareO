@@ -43,13 +43,22 @@ llm_provider = OpenAICompatibleProvider(
     settings.llm_model,
     settings.llm_timeout_seconds,
 )
-rag_pipeline = RAGPipeline(text_embedder, text_vector_store, llm_provider)
+inference_scheduler = FairInferenceScheduler(
+    max_exec=max(1, settings.embedding_concurrency),
+)
+rag_pipeline = RAGPipeline(
+    text_embedder,
+    text_vector_store,
+    llm_provider,
+    scheduler=inference_scheduler,
+)
 agent_tool_runtime = AgentToolRuntime(
     httpx.AsyncClient(timeout=10.0),
     text_embedder,
     text_vector_store,
     embedder,
     vector_store,
+    scheduler=inference_scheduler,
 )
 agent_runner = AgentRunner(llm_provider, agent_tool_runtime)
 
@@ -110,9 +119,9 @@ async def lifespan(app: FastAPI):
     logger.setLevel(settings.log_level)
     logger.info("ai-service starting (log_level=%s)", settings.log_level)
     app.state.embedding_semaphore = asyncio.Semaphore(max(1, settings.embedding_concurrency))
-    app.state.inference_scheduler = FairInferenceScheduler(
-        max_exec=max(1, settings.embedding_concurrency),
-    )
+    app.state.inference_scheduler = inference_scheduler
+    rag_pipeline.scheduler = inference_scheduler
+    agent_tool_runtime.scheduler = inference_scheduler
     if settings.image_backend != "torch":
         await asyncio.to_thread(embedder.verify_artifacts)
     try:
@@ -169,6 +178,7 @@ async def lifespan(app: FastAPI):
     await llm_provider.close()
     await agent_tool_runtime.http.aclose()
     await runtime.stop()
+    await app.state.inference_scheduler.drain()
     await vector_database.close()
     logger.info("ai-service shutting down")
 
@@ -380,6 +390,8 @@ async def answer_rag(
                 for item in result.citations
             ],
         }
+    except SchedulerOverloadedError as exc:
+        raise HTTPException(status_code=429, detail="rag capacity exceeded") from exc
     except LLMError as exc:
         logger.warning("rag provider failed category=%s error=%s", exc.category, exc)
         raise HTTPException(status_code=503, detail=f"rag unavailable: {exc.category}") from exc
