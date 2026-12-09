@@ -138,13 +138,15 @@ Stage 4: 实验驱动的激进压缩与按需存储演进（单因子 A/B 放行
 - **新增迁移**：[009_stage2_chat_and_hot_indexes.sql](../../migrations/postgres/009_stage2_chat_and_hot_indexes.sql)（`conversations.last_message_id`、`conversation_members.unread_count` 及保护历史 `updated_at` 的条件触发器回填、`idx_posts_approved_hot_score`、`bot_task_outbox.sender_id` 与 `idx_bot_outbox_sender_active`、`trg_posts_updated_at` 条件触发器），已同步纳入 [bootstrap_postgres.sh](../../scripts/bootstrap_postgres.sh)。
 - **核心代码落地**：会话窄字段查询与统一锁序物化未读计数、会话/鉴权/图片可见性/Feed 四层带代数 CAS 防脏写的 L1 缓存、图片热图缓存与级联并发上传、混合搜索并行两段回表与浏览量批量聚合、`web/embed.go` 内嵌静态资源 + `FROM scratch`（带 `1777` `/tmp` 与 `-healthcheck`）。
 - **已完成验证（2026-12-09）**：
-  - `go test -race -count=1 ./...`：全部 13 个含测包全绿（含并发吊销 L1 防脏写、`MarkRead` 双向失效、图片可见性并发失效防脏写、未设 `Content-Type` 二进制不 Gzip 等回归测试）；
-  - 真实 `pgvector/pgvector:pg17` + `redis:7-alpine` 集成测试：连续两次执行 `scripts/bootstrap_postgres.sh` 验证 `001`–`009` 迁移幂等，`go test -v -race -count=1 -tags=integration ./internal/repository/... ./internal/pkg/queue/...` 全绿（含 `TestMaterializedUnreadConsistencyAndDeadlockFreedom` 与 `comment_integration_test.go`）；
-  - `CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w"`：静态产物实测 `23 MB`；
-  - `python3 scripts/check_docs.py` 与 `ai-service` `pytest`（164 passed）：通过。
-- **待补验收门禁（启栈后执行）**：
-  - `docker build` 实测 `FROM scratch` 镜像实际体积（预计 ~23.5 MB）、容器内 `-healthcheck` / >32 MiB 上传 / `Asia/Shanghai` / R2 TLS；
-  - `make test-api`、热点 SQL `EXPLAIN (ANALYZE, BUFFERS)`、大图上传峰值堆 `pprof` 与同配额 20 VU k6 三轮 A/B/A 吞吐对照（冷路径 ≥4×、热路径 ≥10×）。
+  - `go test -race -count=1 ./...`：全部 13 个含测包全绿（含鉴权 L1 并发吊销与 Pub/Sub 断线重连清 L1、`FeedService` 失效顺序与低帖数缓存命中、搜贴/搜图代数防脏写失效与双路失败透传 `ErrAISearchBusy`、批量浏览升序防死锁、会话缓存 per-user generation 与 `sync.Pool` Gzip 复用、原图上传失败无条件清理已尝试变体等回归测试）；
+  - 真实 `pgvector/pgvector:pg17` + `redis:7-alpine` 集成测试：完成 `scripts/bootstrap_postgres.sh`（`001`–`009` 迁移幂等）与 `go test -race -count=1 -tags=integration ./...` 全绿（含 `TestAuthRevokeSubscriberReconnectsAndClearsL1`、`TestFeedServiceLowPostCountHitsRedisCacheAndInvalidationOrder`、`TestMaterializedUnreadConsistencyAndDeadlockFreedom`、`comment_integration_test.go`、`upload_cleanup_integration_test.go`、`queue_integration_test.go`）；
+  - `docker build` `FROM scratch` Go 运行镜像实测：**24 MB**（相对基线 `42.3 MB` 下降 **43.3%**）；容器内验证 `/app/shareo -healthcheck`（exit 0）、`Asia/Shanghai` 时区（`+08:00`）、`ca-certificates.crt` HTTPS/TLS 校验通过、`>32 MiB`（34 MiB）认证 multipart 上传落盘 `/tmp`（`1777`）无权限错误、空闲容器内存 **10.54 MiB**；
+  - 容器栈运行 `scripts/test_api.sh`：**47/48 PASS**（唯一失败为未启动 AI 服务时的 `语义搜图 API`，待 Stage 3 整栈联调补齐 `test_api_ai.sh`）；
+  - 热点 SQL `EXPLAIN (ANALYZE, BUFFERS)`（PG17 低内存参数，2000 帖 / 100 会话 / 800 消息 / 800 outbox）：`IsApprovedImage` 命中 `upload_artifacts_object_key_key` + `Index Only Scan` `idx_post_images_url`（`0.042 ms`）；公开 `hot` Feed 命中 `idx_posts_approved_hot_score` 无排序（`0.027 ms`）；`CountPendingBotTasks` 命中 `idx_bot_outbox_sender_active`（`0.084 ms`）；`ListConversationPreviews` 经 `c.last_message_id -> messages_pkey` 与 `uk_conversation_members_pair` 完成（`0.543 ms`，零 `COUNT(*)` 子查询）；
+  - `python3 scripts/check_docs.py`：通过。
+- **未测项（工具未安装，如实保留）**：
+  - 本机未安装 `sqlc`（待具备 `sqlc` 环境核验 `sqlc generate` 零 diff）；
+  - 本机未安装 `k6`（20 VU k6 三轮 A/B/A 吞吐与大图上传 `pprof` 待装工具后补采）。
 
 ---
 
