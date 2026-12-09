@@ -63,6 +63,8 @@ type BotTaskOutbox struct {
 	NextAttemptAt  time.Time  `json:"next_attempt_at"`
 	LastError      string     `json:"last_error"`
 	PublishedAt    *time.Time `json:"published_at,omitempty"`
+	CompletedAt    *time.Time `json:"completed_at,omitempty"`
+	TerminalReason string     `json:"terminal_reason,omitempty"`
 	CreatedAt      time.Time  `json:"created_at"`
 }
 

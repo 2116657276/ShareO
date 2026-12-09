@@ -22,12 +22,22 @@ const (
 )
 
 var (
-	ErrChatInvalid   = errors.New("chat invalid input")
-	ErrChatForbidden = errors.New("chat forbidden")
-	ErrChatNotFound  = errors.New("chat not found")
-	ErrChatConflict  = errors.New("chat conflict")
-	ErrChatCapacity  = errors.New("chat capacity exceeded")
+	ErrChatInvalid         = errors.New("chat invalid input")
+	ErrChatForbidden       = errors.New("chat forbidden")
+	ErrChatNotFound        = errors.New("chat not found")
+	ErrChatConflict        = errors.New("chat conflict")
+	ErrChatCapacity        = errors.New("chat capacity exceeded")
+	ErrBotTaskOrderPending = errors.New("predecessor bot task still pending")
 )
+
+type botHistoryBeforeRepository interface {
+	GetRecentMessagesBefore(ctx context.Context, convID, beforeMessageID int64, n int) ([]model.Message, error)
+}
+
+type botOutboxOrderingRepository interface {
+	HasPendingEarlierBotTask(ctx context.Context, convID, messageID int64) (bool, error)
+	MarkBotTaskDropped(ctx context.Context, messageID int64, reason string) error
+}
 
 type ChatRepository interface {
 	ValidateActiveUsers(context.Context, []int64) error
@@ -668,15 +678,26 @@ func (s *ChatService) getBotTask(ctx context.Context, messageID int64, includeHi
 	if messageID <= 0 {
 		return nil, chatError(ErrChatInvalid, "消息 ID 无效")
 	}
+	dropIfPermanent := func(reason string, retErr error) (*BotTask, error) {
+		if orderRepo, ok := s.repo.(botOutboxOrderingRepository); ok {
+			if dropErr := orderRepo.MarkBotTaskDropped(ctx, messageID, reason); dropErr != nil {
+				slog.Warn("failed to mark permanently invalid bot task dropped", "message_id", messageID, "err", dropErr)
+			}
+		}
+		return nil, retErr
+	}
 	message, err := s.repo.GetMessageByID(ctx, messageID)
 	if err != nil {
 		return nil, err
 	}
 	if message == nil {
-		return nil, chatError(ErrChatNotFound, "消息不存在")
+		return dropIfPermanent("message_not_found", chatError(ErrChatNotFound, "消息不存在"))
 	}
 	conversation, err := s.conversation(ctx, message.ConversationID)
 	if err != nil {
+		if errors.Is(err, ErrChatNotFound) {
+			return dropIfPermanent("conversation_not_found", err)
+		}
 		return nil, err
 	}
 	members, err := s.repo.GetMembers(ctx, conversation.ID)
@@ -684,17 +705,17 @@ func (s *ChatService) getBotTask(ctx context.Context, messageID int64, includeHi
 		return nil, err
 	}
 	if len(members) != 2 {
-		return nil, chatError(ErrChatForbidden, "不是有效的 Bot 私聊")
+		return dropIfPermanent("invalid_bot_conversation", chatError(ErrChatForbidden, "不是有效的 Bot 私聊"))
 	}
 	var bot *model.User
 	senderIsMember := false
 	for _, member := range members {
 		if member.User == nil || member.User.Status != model.UserStatusActive {
-			return nil, chatError(ErrChatForbidden, "会话成员不可用")
+			return dropIfPermanent("inactive_member", chatError(ErrChatForbidden, "会话成员不可用"))
 		}
 		if member.User.IsBot != 0 && member.User.Username == model.ShareOBotUsername {
 			if bot != nil {
-				return nil, chatError(ErrChatForbidden, "不是有效的 Bot 私聊")
+				return dropIfPermanent("duplicate_bot_member", chatError(ErrChatForbidden, "不是有效的 Bot 私聊"))
 			}
 			copy := *member.User
 			bot = &copy
@@ -703,11 +724,26 @@ func (s *ChatService) getBotTask(ctx context.Context, messageID int64, includeHi
 		}
 	}
 	if bot == nil || bot.ID == message.SenderID || !senderIsMember {
-		return nil, chatError(ErrChatForbidden, "不是有效的 Bot 私聊")
+		return dropIfPermanent("invalid_bot_sender", chatError(ErrChatForbidden, "不是有效的 Bot 私聊"))
+	}
+	if includeHistory {
+		if orderRepo, ok := s.repo.(botOutboxOrderingRepository); ok {
+			blocked, orderErr := orderRepo.HasPendingEarlierBotTask(ctx, conversation.ID, message.ID)
+			if orderErr != nil {
+				return nil, orderErr
+			}
+			if blocked {
+				return nil, ErrBotTaskOrderPending
+			}
+		}
 	}
 	history := make([]model.Message, 0)
 	if includeHistory {
-		history, err = s.repo.GetRecentMessages(ctx, conversation.ID, 20)
+		if beforeRepo, ok := s.repo.(botHistoryBeforeRepository); ok {
+			history, err = beforeRepo.GetRecentMessagesBefore(ctx, conversation.ID, message.ID, 20)
+		} else {
+			history, err = s.repo.GetRecentMessages(ctx, conversation.ID, 20)
+		}
 		if err != nil {
 			return nil, err
 		}

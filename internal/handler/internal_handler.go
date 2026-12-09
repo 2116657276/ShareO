@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"errors"
 	"github.com/go-chi/chi/v5"
 	"net/http"
 	"strconv"
@@ -141,6 +142,10 @@ func (h *InternalHandler) BotTask(w http.ResponseWriter, r *http.Request) {
 		task, err = h.chatSvc.GetBotTask(r.Context(), messageID)
 	}
 	if err != nil {
+		if errors.Is(err, service.ErrBotTaskOrderPending) {
+			response.Error(w, http.StatusServiceUnavailable, response.ErrCodeInternal, "前序 Bot 消息仍在处理中")
+			return
+		}
 		handleChatError(w, err)
 		return
 	}
@@ -169,6 +174,10 @@ func (h *InternalHandler) BotReply(w http.ResponseWriter, r *http.Request) {
 		model.BotReplyMeta{Mode: req.Mode, Trace: req.AgentTrace},
 	)
 	if err != nil {
+		if errors.Is(err, service.ErrBotTaskOrderPending) {
+			response.Error(w, http.StatusServiceUnavailable, response.ErrCodeInternal, "前序 Bot 消息仍在处理中")
+			return
+		}
 		handleChatError(w, err)
 		return
 	}

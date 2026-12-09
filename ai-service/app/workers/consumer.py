@@ -1,4 +1,6 @@
-"""Redis Stream consumer with ownership heartbeats, reclaim, and ACK support."""
+"""Redis Stream consumer with bounded concurrency, per-partition fairness, heartbeats, and drain."""
+
+from __future__ import annotations
 
 import asyncio
 import logging
@@ -33,7 +35,18 @@ return redis.call('XACK', KEYS[1], KEYS[2], ARGV[1])
 
 
 class StreamConsumer:
-    """Generic Redis Stream consumer with consumer group support."""
+    """Generic Redis Stream consumer with consumer group support.
+
+    When `max_concurrency > 1`, implements acquire-slot-before-pull:
+    1. Acquires a global concurrency slot BEFORE calling XREADGROUP (count=1)
+       so messages are never hoarded without active ownership heartbeats.
+    2. Immediately starts an independent ownership heartbeat task per message.
+    3. Enforces per-partition (e.g. per-conversation) bounded concurrency so
+       same-conversation messages stay ordered while other conversations run
+       concurrently.
+    4. On stop(), ceases pulling new messages and drains in-flight tasks up to
+       `drain_timeout_seconds`; unfinished tasks are cancelled and NOT ACKed.
+    """
 
     def __init__(
         self,
@@ -47,9 +60,17 @@ class StreamConsumer:
         dead_letter_handler: Handler | None = None,
         batch_size: int = 10,
         ownership_heartbeat_ms: int | None = None,
+        max_concurrency: int = 1,
+        partition_key: str | None = None,
+        max_inflight_per_partition: int = 1,
+        drain_timeout_seconds: float = 10.0,
     ):
         if batch_size < 1:
             raise ValueError("batch_size must be positive")
+        if max_concurrency < 1:
+            raise ValueError("max_concurrency must be positive")
+        if max_inflight_per_partition < 1:
+            raise ValueError("max_inflight_per_partition must be positive")
         if ownership_heartbeat_ms is not None and ownership_heartbeat_ms < 1:
             raise ValueError("ownership_heartbeat_ms must be positive")
         if ownership_heartbeat_ms is not None and ownership_heartbeat_ms >= min_idle_time_ms:
@@ -64,7 +85,15 @@ class StreamConsumer:
         self.dead_letter_handler = dead_letter_handler
         self.batch_size = batch_size
         self.ownership_heartbeat_ms = ownership_heartbeat_ms
+        self.max_concurrency = max_concurrency
+        self.partition_key = partition_key
+        self.max_inflight_per_partition = max_inflight_per_partition
+        self.drain_timeout_seconds = max(0.0, float(drain_timeout_seconds))
         self._running = False
+        self._slots: asyncio.Semaphore | None = None
+        self._in_flight: set[asyncio.Task[Any]] = set()
+        self._partition_sems: dict[str, asyncio.Semaphore] = {}
+        self._partition_refs: dict[str, int] = {}
 
     async def ensure_group(self):
         """Create the consumer group if it does not exist."""
@@ -131,6 +160,22 @@ class StreamConsumer:
                 )
                 return
 
+    def _acquire_partition_sem(self, key: str) -> asyncio.Semaphore:
+        sem = self._partition_sems.get(key)
+        if sem is None:
+            sem = asyncio.Semaphore(self.max_inflight_per_partition)
+            self._partition_sems[key] = sem
+        self._partition_refs[key] = self._partition_refs.get(key, 0) + 1
+        return sem
+
+    def _release_partition_ref(self, key: str) -> None:
+        refs = self._partition_refs.get(key, 0) - 1
+        if refs <= 0:
+            self._partition_refs.pop(key, None)
+            self._partition_sems.pop(key, None)
+        else:
+            self._partition_refs[key] = refs
+
     async def _process_message(self, handler: Handler, msg_id: str, fields: dict[str, Any]):
         ownership_lost = asyncio.Event()
         heartbeat_task: asyncio.Task | None = None
@@ -156,143 +201,274 @@ class StreamConsumer:
                 self._heartbeat_ownership(msg_id, ownership_lost),
                 name=f"stream-ownership:{self.stream}:{msg_id}",
             )
+
+        partition_val = (
+            str(fields.get(self.partition_key))
+            if self.partition_key and fields.get(self.partition_key) is not None
+            else None
+        )
+        partition_sem = (
+            self._acquire_partition_sem(partition_val) if partition_val is not None else None
+        )
         try:
+            if partition_sem is not None:
+                await partition_sem.acquire()
             try:
-                await handler(msg_id, fields)
-            except Exception:
                 if ownership_lost.is_set():
                     logger.warning(
-                        "discarding failed result after ownership loss stream=%s id=%s",
+                        "skipping execution after ownership loss stream=%s id=%s",
                         self.stream,
                         msg_id,
                     )
                     return
-                attempts = await self._delivery_count(msg_id)
-                if self.max_retries is not None and attempts >= self.max_retries + 1:
-                    if self.dead_letter_handler is not None:
-                        try:
-                            await self.dead_letter_handler(msg_id, fields)
-                        except Exception:
-                            logger.exception(
-                                "dead-letter handler failed; message remains pending "
-                                "stream=%s id=%s",
-                                self.stream,
-                                msg_id,
-                            )
-                            return
+                try:
+                    await handler(msg_id, fields)
+                except asyncio.CancelledError:
+                    # Unfinished task on shutdown: DO NOT ACK so it can be reclaimed.
+                    raise
+                except Exception:
                     if ownership_lost.is_set():
                         logger.warning(
-                            "skipping ACK after ownership loss stream=%s id=%s",
+                            "discarding failed result after ownership loss stream=%s id=%s",
                             self.stream,
                             msg_id,
                         )
                         return
-                    logger.exception(
-                        "dropping message after retries stream=%s id=%s attempts=%d fields=%r",
-                        self.stream,
-                        msg_id,
-                        attempts,
-                        fields,
-                    )
-                    if not await self._ack_if_owned(msg_id):
-                        logger.warning(
-                            "message ownership changed before ACK stream=%s id=%s",
+                    attempts = await self._delivery_count(msg_id)
+                    if self.max_retries is not None and attempts >= self.max_retries + 1:
+                        if self.dead_letter_handler is not None:
+                            try:
+                                await self.dead_letter_handler(msg_id, fields)
+                            except Exception:
+                                logger.exception(
+                                    "dead-letter handler failed; message remains pending "
+                                    "stream=%s id=%s",
+                                    self.stream,
+                                    msg_id,
+                                )
+                                return
+                        if ownership_lost.is_set():
+                            logger.warning(
+                                "skipping ACK after ownership loss stream=%s id=%s",
+                                self.stream,
+                                msg_id,
+                            )
+                            return
+                        logger.exception(
+                            "dropping message after retries stream=%s id=%s attempts=%d fields=%r",
                             self.stream,
                             msg_id,
+                            attempts,
+                            fields,
                         )
-                else:
-                    logger.exception(
-                        "message remains pending stream=%s id=%s attempts=%d",
+                        if not await self._ack_if_owned(msg_id):
+                            logger.warning(
+                                "message ownership changed before ACK stream=%s id=%s",
+                                self.stream,
+                                msg_id,
+                            )
+                    else:
+                        logger.exception(
+                            "message remains pending stream=%s id=%s attempts=%d",
+                            self.stream,
+                            msg_id,
+                            attempts,
+                        )
+                    return
+                if ownership_lost.is_set():
+                    logger.warning(
+                        "skipping ACK after ownership loss stream=%s id=%s",
                         self.stream,
                         msg_id,
-                        attempts,
                     )
-                return
-            if ownership_lost.is_set():
-                logger.warning(
-                    "skipping ACK after ownership loss stream=%s id=%s",
-                    self.stream,
-                    msg_id,
-                )
-                return
-            if not await self._ack_if_owned(msg_id):
-                logger.warning(
-                    "message ownership changed before ACK stream=%s id=%s",
-                    self.stream,
-                    msg_id,
-                )
+                    return
+                if not await self._ack_if_owned(msg_id):
+                    logger.warning(
+                        "message ownership changed before ACK stream=%s id=%s",
+                        self.stream,
+                        msg_id,
+                    )
+            finally:
+                if partition_sem is not None:
+                    partition_sem.release()
         finally:
+            if partition_val is not None:
+                self._release_partition_ref(partition_val)
             if heartbeat_task is not None:
                 heartbeat_task.cancel()
                 await asyncio.gather(heartbeat_task, return_exceptions=True)
 
+    def _spawn_with_slot(
+        self,
+        handler: Handler,
+        msg_id: str,
+        fields: dict[str, Any],
+        slots: asyncio.Semaphore,
+    ) -> None:
+        async def runner() -> None:
+            try:
+                await self._process_message(handler, msg_id, fields)
+            finally:
+                slots.release()
+
+        task = asyncio.create_task(runner(), name=f"stream-worker:{self.stream}:{msg_id}")
+        self._in_flight.add(task)
+        task.add_done_callback(self._in_flight.discard)
+
     async def reclaim_pending(self, handler: Handler):
         """Claim idle pending messages and process the claimed payloads immediately."""
-        claimed = await self.redis.xautoclaim(
-            self.stream,
-            self.group,
-            self.consumer,
-            min_idle_time=self.min_idle_time_ms,
-            start_id="0-0",
-            count=self.batch_size,
-        )
-        messages = claimed[1]
-        if messages:
-            logger.info("auto-claimed %d pending messages from %s", len(messages), self.stream)
-        for msg_id, fields in messages:
-            await self._process_message(handler, msg_id, fields)
+        if self.max_concurrency == 1:
+            claimed = await self.redis.xautoclaim(
+                self.stream,
+                self.group,
+                self.consumer,
+                min_idle_time=self.min_idle_time_ms,
+                start_id="0-0",
+                count=self.batch_size,
+            )
+            messages = claimed[1]
+            if messages:
+                logger.info("auto-claimed %d pending messages from %s", len(messages), self.stream)
+            for msg_id, fields in messages:
+                await self._process_message(handler, msg_id, fields)
+            return
 
-    async def run(self, handler: Handler):
-        """Main loop: XREADGROUP → handle → XACK."""
-        self._running = True
+        # Concurrent mode: acquire a slot BEFORE claiming each pending message.
+        slots = self._slots
+        if slots is None:
+            slots = asyncio.Semaphore(self.max_concurrency)
+            self._slots = slots
         while self._running:
-            try:
-                await self.ensure_group()
-                await self.reclaim_pending(handler)
+            if slots.locked():
                 break
-            except Exception as exc:
-                logger.error("consumer startup error in %s: %s", self.stream, exc)
-                await asyncio.sleep(1)
-        last_reclaim = time.monotonic()
-        while self._running:
+            await slots.acquire()
             try:
-                results = await self.redis.xreadgroup(
+                claimed = await self.redis.xautoclaim(
+                    self.stream,
                     self.group,
                     self.consumer,
-                    {self.stream: ">"},
-                    count=self.batch_size,
-                    block=5000,
+                    min_idle_time=self.min_idle_time_ms,
+                    start_id="0-0",
+                    count=1,
                 )
-                if not results:
-                    results = []
-                for _, messages in results:
-                    for msg_id, fields in messages:
-                        await self._process_message(handler, msg_id, fields)
-                now = time.monotonic()
-                if (now - last_reclaim) * 1000 >= self.reclaim_interval_ms:
+            except Exception:
+                slots.release()
+                raise
+            messages = claimed[1]
+            if not messages:
+                slots.release()
+                break
+            msg_id, fields = messages[0]
+            logger.info("auto-claimed pending message id=%s from %s", msg_id, self.stream)
+            self._spawn_with_slot(handler, msg_id, fields, slots)
+
+    async def _drain_in_flight(self) -> None:
+        if not self._in_flight:
+            return
+        pending = list(self._in_flight)
+        if self.drain_timeout_seconds > 0:
+            done, still_running = await asyncio.wait(pending, timeout=self.drain_timeout_seconds)
+            _ = done
+        else:
+            still_running = set(pending)
+        if still_running:
+            logger.warning(
+                "cancelling %d unfinished tasks after drain timeout stream=%s (will not ACK)",
+                len(still_running),
+                self.stream,
+            )
+            for task in still_running:
+                task.cancel()
+            await asyncio.gather(*still_running, return_exceptions=True)
+
+    async def run(self, handler: Handler):
+        """Main loop: acquire slot -> XREADGROUP -> handle -> XACK."""
+        self._running = True
+        self._slots = asyncio.Semaphore(self.max_concurrency)
+        try:
+            while self._running:
+                try:
+                    await self.ensure_group()
                     await self.reclaim_pending(handler)
-                    last_reclaim = now
-            except ResponseError as exc:
-                if "NOGROUP" in str(exc):
-                    try:
-                        await self.ensure_group()
-                        logger.warning(
-                            "consumer group recreated after Redis stream reset stream=%s group=%s",
-                            self.stream,
+                    break
+                except Exception as exc:
+                    logger.error("consumer startup error in %s: %s", self.stream, exc)
+                    await asyncio.sleep(1)
+
+            last_reclaim = time.monotonic()
+            while self._running:
+                try:
+                    if self.max_concurrency == 1:
+                        results = await self.redis.xreadgroup(
                             self.group,
+                            self.consumer,
+                            {self.stream: ">"},
+                            count=self.batch_size,
+                            block=5000,
                         )
-                    except Exception as recreate_exc:
-                        logger.error(
-                            "consumer group recreation failed in %s: %s",
-                            self.stream,
-                            recreate_exc,
-                        )
-                else:
-                    logger.error("consumer loop error in %s: %s", self.stream, exc)
-                await asyncio.sleep(1)
-            except Exception as exc:
-                logger.error("consumer loop error in %s: %s", self.stream, exc)
-                await asyncio.sleep(1)
+                        if not results:
+                            results = []
+                        for _, messages in results:
+                            for msg_id, fields in messages:
+                                await self._process_message(handler, msg_id, fields)
+                    else:
+                        # Acquire a concurrency slot BEFORE pulling from Redis.
+                        await self._slots.acquire()
+                        if not self._running:
+                            self._slots.release()
+                            break
+                        try:
+                            results = await self.redis.xreadgroup(
+                                self.group,
+                                self.consumer,
+                                {self.stream: ">"},
+                                count=1,
+                                block=1000,
+                            )
+                        except Exception:
+                            self._slots.release()
+                            raise
+                        dispatched = False
+                        if results:
+                            for _, messages in results:
+                                if messages:
+                                    msg_id, fields = messages[0]
+                                    self._spawn_with_slot(handler, msg_id, fields, self._slots)
+                                    dispatched = True
+                                    break
+                        if not dispatched:
+                            self._slots.release()
+
+                    now = time.monotonic()
+                    if (now - last_reclaim) * 1000 >= self.reclaim_interval_ms:
+                        await self.reclaim_pending(handler)
+                        last_reclaim = now
+                except ResponseError as exc:
+                    if "NOGROUP" in str(exc):
+                        try:
+                            await self.ensure_group()
+                            logger.warning(
+                                "consumer group recreated after Redis stream reset stream=%s group=%s",
+                                self.stream,
+                                self.group,
+                            )
+                        except Exception as recreate_exc:
+                            logger.error(
+                                "failed to recreate consumer group stream=%s group=%s: %s",
+                                self.stream,
+                                self.group,
+                                recreate_exc,
+                            )
+                    else:
+                        logger.error("consumer error in %s: %s", self.stream, exc)
+                    await asyncio.sleep(1)
+                except asyncio.CancelledError:
+                    break
+                except Exception as exc:
+                    logger.error("consumer error in %s: %s", self.stream, exc)
+                    await asyncio.sleep(1)
+        finally:
+            await self._drain_in_flight()
 
     def stop(self):
         self._running = False

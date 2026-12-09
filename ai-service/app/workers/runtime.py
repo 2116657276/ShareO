@@ -77,6 +77,10 @@ class WorkerRuntime:
                 dead_letter_handler=self.bot_handler.fallback,
                 batch_size=1,
                 ownership_heartbeat_ms=bot_heartbeat_interval_ms,
+                max_concurrency=settings.bot_concurrency,
+                partition_key="conversation_id",
+                max_inflight_per_partition=settings.bot_max_inflight_per_conversation,
+                drain_timeout_seconds=settings.bot_drain_timeout_seconds,
             ),
         ]
         self.handlers = {
@@ -100,9 +104,13 @@ class WorkerRuntime:
     async def stop(self) -> None:
         for consumer in self.consumers:
             consumer.stop()
-        for task in self.tasks:
-            task.cancel()
         if self.tasks:
+            _, pending = await asyncio.wait(
+                self.tasks,
+                timeout=max(0.5, settings.bot_drain_timeout_seconds + 2.0),
+            )
+            for task in pending:
+                task.cancel()
             await asyncio.gather(*self.tasks, return_exceptions=True)
         self.tasks.clear()
         await self.http.aclose()

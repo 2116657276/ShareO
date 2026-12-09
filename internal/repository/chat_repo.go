@@ -623,10 +623,76 @@ func (r *ChatRepo) CreateBotReplyWithMeta(ctx context.Context, sourceMessageID, 
 		if err := queries.LinkBotReply(ctx, sqlcgen.LinkBotReplyParams{SourceMessageID: sourceMessageID, ReplyMessageID: message.ID}); err != nil {
 			return err
 		}
+		if _, err := tx.Exec(ctx, `
+            UPDATE bot_task_outbox
+            SET status = 'replied', completed_at = NOW(), last_error = ''
+            WHERE message_id = $1 AND status IN ('pending', 'published')`, sourceMessageID); err != nil {
+			return err
+		}
 		result, created = message, true
 		return nil
 	})
 	return result, created, err
+}
+
+// HasPendingEarlierBotTask reports whether an earlier source message in the same
+// conversation still has a non-terminal bot_task_outbox entry without a bot_replies row.
+func (r *ChatRepo) HasPendingEarlierBotTask(ctx context.Context, convID, messageID int64) (bool, error) {
+	if r.db == nil {
+		return false, nil
+	}
+	var exists bool
+	err := r.db.QueryRow(ctx, `
+        SELECT EXISTS (
+            SELECT 1 FROM bot_task_outbox AS task
+            WHERE task.conversation_id = $1
+              AND task.message_id < $2
+              AND task.status IN ('pending', 'published')
+              AND NOT EXISTS (SELECT 1 FROM bot_replies AS br WHERE br.source_message_id = task.message_id)
+        )`, convID, messageID).Scan(&exists)
+	return exists, err
+}
+
+// MarkBotTaskDropped transitions a permanently invalid bot task to terminal 'dropped'
+// state so subsequent messages in the same conversation are not blocked.
+func (r *ChatRepo) MarkBotTaskDropped(ctx context.Context, messageID int64, reason string) error {
+	if r.db == nil || messageID <= 0 {
+		return nil
+	}
+	reason = strings.TrimSpace(reason)
+	if len(reason) > 256 {
+		reason = reason[:256]
+	}
+	_, err := r.db.Exec(ctx, `
+        UPDATE bot_task_outbox
+        SET status = 'dropped', completed_at = NOW(), terminal_reason = $2
+        WHERE message_id = $1 AND status IN ('pending', 'published')`, messageID, reason)
+	return err
+}
+
+// CleanupTerminalBotOutbox prunes aged terminal ('replied'/'dropped') outbox rows
+// in bounded batches. It NEVER deletes bot_replies idempotency records.
+func (r *ChatRepo) CleanupTerminalBotOutbox(ctx context.Context, olderThan time.Time, limit int) (int64, error) {
+	if r.db == nil {
+		return 0, nil
+	}
+	if limit <= 0 || limit > 500 {
+		limit = 200
+	}
+	tag, err := r.db.Exec(ctx, `
+        DELETE FROM bot_task_outbox
+        WHERE id IN (
+            SELECT id FROM bot_task_outbox
+            WHERE status IN ('replied', 'dropped')
+              AND completed_at IS NOT NULL
+              AND completed_at < $1
+            ORDER BY completed_at ASC
+            LIMIT $2
+        )`, olderThan, limit)
+	if err != nil {
+		return 0, err
+	}
+	return tag.RowsAffected(), nil
 }
 
 func botConversationUser(members []model.ConversationMember, sourceID int64) *model.User {
@@ -702,6 +768,18 @@ func (r *ChatRepo) GetRecentMessages(ctx context.Context, convID int64, n int) (
 		limit = &n
 	}
 	return messagesWithSender(ctx, r.db, "SELECT * FROM messages WHERE conversation_id = $1 ORDER BY id DESC LIMIT $2", convID, limit)
+}
+
+// GetRecentMessagesBefore returns up to n messages strictly preceding beforeMessageID
+// in descending ID order so LIMIT applies AFTER the causal boundary filter.
+func (r *ChatRepo) GetRecentMessagesBefore(ctx context.Context, convID, beforeMessageID int64, n int) ([]model.Message, error) {
+	var limit *int
+	if n >= 0 {
+		limit = &n
+	}
+	return messagesWithSender(ctx, r.db,
+		"SELECT * FROM messages WHERE conversation_id = $1 AND id < $2 ORDER BY id DESC LIMIT $3",
+		convID, beforeMessageID, limit)
 }
 
 func (r *ChatRepo) UpdateReadMarker(ctx context.Context, convID, userID, messageID int64) error {

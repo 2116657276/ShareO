@@ -40,6 +40,9 @@ class Settings(BaseSettings):
     llm_timeout_seconds: float = 30.0
     bot_reclaim_interval_ms: int = 10_000
     bot_min_idle_time_ms: int = 30_000
+    bot_concurrency: int = 4
+    bot_max_inflight_per_conversation: int = 1
+    bot_drain_timeout_seconds: float = 10.0
     rag_prompt_version: str = "rag-v1"
     agent_enabled: bool = True
     agent_max_rounds: int = 4
@@ -84,6 +87,8 @@ class Settings(BaseSettings):
             "rag_max_sources": (1, 20),
             "bot_reclaim_interval_ms": (1000, 600_000),
             "bot_min_idle_time_ms": (1000, 3_600_000),
+            "bot_concurrency": (1, 16),
+            "bot_max_inflight_per_conversation": (1, 4),
             "agent_max_rounds": (1, 12),
             "agent_max_tool_calls": (1, 32),
             "agent_max_parallel_tools": (1, 8),

@@ -1,7 +1,7 @@
 # ShareO 低内存与性能深度优化设计（方案 A+）
 
 > 关联决策：[ADR-010](../adr/ADR-010-low-memory-performance-architecture.md) · 基线分支：`deploy/vps-low-memory`（`991f1ae`）· 更新日期：2026-12-09
-> 当前进度：**Stage 0 静态磁盘基线已完成**（运行态内存与压测待启栈补采）；**Stage 1 与 Stage 2 代码、迁移（`007`–`009`）、单测及真实 PG17 + Redis 7 集成测试均已通过**；下一步进入 **Stage 3**（并在启栈后补齐运行态 A/B/A 压测门禁）。
+> 当前进度：**Stage 0 静态磁盘基线已完成**（运行态压测待装 `k6` 补采）；**Stage 1、Stage 2（含审计修复、`FROM scratch` 24 MB 实测与热点 SQL `EXPLAIN`）与 Stage 3（3.1–3.3：AI 镜像 1.33 GB → 383 MB、动态轴 ONNX/公平调度/UNNEST 流水线、迁移 `010` 与 Bot 跨会话有界并发）代码、单测及真实 PG17 + Redis 7 集成测试均已通过**；下一步进入在线四套评测集复评与 **Stage 4** 单因子试验。
 > 本文同时作为实施蓝图与阶段进度台账；所有性能、内存与磁盘收益均以同硬件同配额实测对照为准。
 
 ## 一、目标与不可逾越的边界
@@ -33,8 +33,8 @@
 |---|---|---|---|
 | **Stage 0** | 洁净基线快照与剖析门禁 | **部分完成**（静态体积已采集） | 镜像总计 `1.90 GB`、RN50 模型 `294 MB`、卷体积已入账；**运行态内存曲线、20 VU k6、Go `pprof`、PG `EXPLAIN` 待启栈补采** |
 | **Stage 1** | 正确性修复、低风险速赢与资源止血 | **已完成（含 PG17/Redis 7 集成测试）** | 迁移 `007`/`008`、切块/指纹对账、单 `GET`、图片中间件修复、持久清理队列、安全 `XTRIM MINID`、日志/PG/Redis 封顶已落地；`go test -race -tags=integration ./...` 与 `pytest` 全绿 |
-| **Stage 2** | Go / PostgreSQL 5×+ 吞吐重构与极简容器化 | **已完成代码、迁移与集成测试** | 迁移 `009`、物化 `last_message_id`/`unread_count` + 统一锁序、会话/鉴权/图片/Feed 代数防脏写 L1 缓存、混合搜索与写路径减锁、级联并发上传、`go:embed` + `scratch`（arm64 静态产物 `23 MB`）；**`docker build` 实测、热点 `EXPLAIN`、上传 `pprof` 与 20 VU k6 A/B/A 待启栈验收** |
-| **Stage 3** | AI 运行态激进瘦身、推理加速与 Bot 有界并发 | **待实施（下一步）** | 多阶段去 `torch`/`langgraph`/`fastembed`、动态轴 ONNX 重导出、公平调度、Bot 历史 SQL 与持久排序并发 |
+| **Stage 2** | Go / PostgreSQL 5×+ 吞吐重构与极简容器化 | **已完成（含审计修复、容器与 `EXPLAIN` 验收）** | 迁移 `009`、物化未读 + 统一锁序、四层代数防脏写 L1 缓存、并发上传孤儿清理、`FROM scratch` 实测 `24 MB`（空闲 `10.54 MiB`）、4 条热点 SQL 全部命中预期索引、`test_api.sh` Go 接口全过；`k6`/`sqlc` 未装暂记未测项 |
+| **Stage 3** | AI 运行态激进瘦身、推理加速与 Bot 有界并发 | **已完成代码、迁移 `010` 与 PG17/Redis7 集成验收** | 去 `torch`/`langgraph`/`fastembed` 多阶段镜像 `1.33 GB → 383 MB`（-71.2%，冷启 `33–56 MiB`）、动态轴 ONNX + Query LRU + 公平调度 + `UNNEST` 流水线、迁移 `010` + `GetRecentMessagesBefore` + Bot 先占槽后拉取并发；在线四套评测集待接真实模型与 LLM 凭据复评 |
 | **Stage 4** | 实验驱动的激进压缩与按需存储演进 | **待实施** | 双模型量化、图像塔空闲卸载、`halfvec`、按实测触发 R2 批量预留 / `pg_trgm` / 去重 / `LocalFS` |
 
 ```text
@@ -169,9 +169,19 @@ Stage 4: 实验驱动的激进压缩与按需存储演进（单因子 A/B 放行
 - **持久状态与同会话顺序**：扩展 `bot_task_outbox` 终态表达（覆盖成功回复、永久无效/最终丢弃终态），以已提交源消息与持久任务状态建立前序约束，防止退避重发或重启导致同会话乱序；同步维护历史 outbox 清理任务（须确认终态与恢复窗口，绝不误删 `bot_replies` 幂等记录）。
 - **先占槽后拉取并发模型**：改造 [consumer.py](../../ai-service/app/workers/consumer.py) 与 [runtime.py](../../ai-service/app/workers/runtime.py)，采用 `Semaphore(4~6)` 先占槽再按需拉取并立即启动独立所有权心跳（杜绝囤积无心跳消息导致误重领）；限制单会话最大在途占槽保障跨会话公平；仅 ~10 ms 本地 ONNX 推理保留串行互斥；停机时停止领取并有限排空，未完成任务不 ACK。
 
-#### Stage 3 验收门禁
-- 全部 Python 单测、集成测试与四套评测集（38 搜图 / 32 搜贴 / 30 v2 RAG / 36 v2 Agent）质量零退化。
-- 固定 Provider fixture 下 1/2/4 活动会话对照验证多会话吞吐大幅提升；双消费者 SIGKILL / 重领 / 重复投递 / 同会话乱序恢复测试全绿；AI 镜像压至目标区间。
+#### Stage 3 落地清单与验证状态
+- **新增迁移**：[010_stage3_bot_outbox_ordering.sql](../../migrations/postgres/010_stage3_bot_outbox_ordering.sql)（扩展 `bot_task_outbox.status` 终态 `replied`/`dropped`、增 `completed_at`/`terminal_reason` 与部分索引 `idx_bot_outbox_conv_active`、`idx_bot_outbox_terminal_completed`），已纳入 [bootstrap_postgres.sh](../../scripts/bootstrap_postgres.sh) 并验证连续两次执行幂等。
+- **核心代码落地**：
+  - **3.1**：剥离 `torch`/`transformers` 至 `export` 依赖组，移除 `langgraph`/`langchain-core`/`fastembed`/`watchfiles`/`websockets`（卸载 44 个传递包）；[graph.py](../../ai-service/app/agent/graph.py) 改为纯异步循环；[rag/embedding.py](../../ai-service/app/rag/embedding.py) 改为 `onnxruntime` + `tokenizers` 直载并支持 `manifest.json` SHA-256 校验；[ai-service/Dockerfile](../../ai-service/Dockerfile) 改为多阶段 `debian:bookworm-slim` + `libgomp1`；[compose.orbstack.yaml](../../deploy/compose.orbstack.yaml) 改为零 Python fork 的 bash `/dev/tcp` 健康检查。
+  - **3.2**：[export_image_encoder.py](../../scripts/export_image_encoder.py) 与 [onnx_image.py](../../ai-service/app/core/onnx_image.py) 适配 `dynamic_axes`（batch + 动态 `seq_len`）与 `ORT_ENABLE_ALL`/`kSameAsRequested`/环境变量 `SHAREO_AI_ONNX_INTRA_OP_THREADS`；新增 [query_cache.py](../../ai-service/app/core/query_cache.py) 按字节封顶 LRU 与 [scheduler.py](../../ai-service/app/core/scheduler.py) 在线优先+老化公平调度（取消等待底层线程退出再释槽）；[indexer.py](../../ai-service/app/workers/indexer.py) 实现 `medium` 优先拉取、JPEG `draft("RGB", (224, 224))`、下载/推理流水线；[core/vectorstore.py](../../ai-service/app/core/vectorstore.py) 与 [rag/vectorstore.py](../../ai-service/app/rag/vectorstore.py) 改为 `UNNEST` 批量 upsert。
+  - **3.3**：[chat_repo.go](../../internal/repository/chat_repo.go) 与 [chat_service.go](../../internal/service/chat_service.go) 修复 `GetBotTask` 历史查询先按 `id < source_message_id` 过滤再 `LIMIT 20`，补齐 `HasPendingEarlierBotTask` 同会话前序约束、`MarkBotTaskDropped` 与不碰 `bot_replies` 的 `CleanupTerminalBotOutbox`；[consumer.py](../../ai-service/app/workers/consumer.py) 与 [runtime.py](../../ai-service/app/workers/runtime.py) 改为 `Semaphore(bot_concurrency)` 先占槽后拉取、立即启动所有权心跳、单会话限 1 在途、停机有限排空且未完成不 ACK。
+- **已完成验证（2026-12-09）**：
+  - `docker build` AI 多阶段镜像实测：**383 MB**（相对基线 `1.33 GB` 下降 **71.2%**，减重 `947 MB`；未含 MinIO 整栈四镜像合计 `932 MB`，相对 `1.90 GB` 下降 **50.9%**）；冷启容器内存实测 **33.25 MiB**（fixture）/ **56.39 MiB**（`app.main`），bash `/dev/tcp` 健康检查返回 `HTTP/1.1 200 OK`；
+  - Go：`go vet ./...`、`go test -race -count=1 ./...` 与真实 PG17 + Redis 7 下 `go test -race -count=1 -tags=integration ./...` 全部 13 个含测包全绿（含 `TestStage33BotHistoryBeforeLimitAndOutboxOrderingCleanup`）；
+  - Python：`ruff check .`、`ruff format --check .`、`uv run --frozen pytest -m "not integration"`（**173 passed, 4 skipped**，含 1/2/4 活动会话固定 Provider fixture 吞吐对照、同会话严格串行与停机排空不 ACK）与真实 PG17 + Redis 7 下 `uv run --frozen pytest -m integration`（**8 passed**，含 `UNNEST` 批量 upsert 与双消费者断连重领/同会话乱序恢复）；
+  - `python3 scripts/check_docs.py`：通过。
+- **待补在线验收（需真实模型资产与 LLM 凭据）**：
+  - 使用已导出动态轴 ONNX 模型包与 LLM API 凭据运行四套评测集（38 搜图 / 32 搜贴 / 30 v2 RAG / 36 v2 Agent）与 `scripts/test_api_ai.sh` 端到端复评。
 
 ---
 

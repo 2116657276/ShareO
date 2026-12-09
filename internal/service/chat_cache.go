@@ -11,11 +11,11 @@ import (
 )
 
 const (
-	defaultConvCacheMaxUsers    = 2048
-	defaultConvCacheMaxBytes    = 32 * 1024 * 1024 // 32 MiB
-	convCacheGzipThreshold      = 1024
-	convCacheMaxPooledBufCap    = 256 * 1024
-	convCacheMaxUserGenMapSize  = 16384
+	defaultConvCacheMaxUsers   = 2048
+	defaultConvCacheMaxBytes   = 32 * 1024 * 1024 // 32 MiB
+	convCacheGzipThreshold     = 1024
+	convCacheMaxPooledBufCap   = 256 * 1024
+	convCacheMaxUserGenMapSize = 16384
 )
 
 var (
