@@ -413,7 +413,7 @@ async def search_images(
     try:
         scheduler = getattr(app.state, "inference_scheduler", None)
         if scheduler is None:
-            scheduler = FairInferenceScheduler(max_exec=max(1, settings.embedding_concurrency))
+            scheduler = inference_scheduler
             app.state.inference_scheduler = scheduler
         vector = await scheduler.run(
             run_embedding,
@@ -459,7 +459,7 @@ async def search_posts(
     try:
         scheduler = getattr(app.state, "inference_scheduler", None)
         if scheduler is None:
-            scheduler = FairInferenceScheduler(max_exec=max(1, settings.embedding_concurrency))
+            scheduler = inference_scheduler
             app.state.inference_scheduler = scheduler
         vector = await scheduler.run(
             run_embedding,

@@ -72,6 +72,7 @@ class FairInferenceScheduler:
 
         self._active_exec = 0
         self._pending_bytes = 0
+        self._oversize_bytes = 0
         self._seq = 0
         self._waiters: list[_Waiter] = []
         self._running_tasks: set[asyncio.Task[Any]] = set()
@@ -104,9 +105,11 @@ class FairInferenceScheduler:
             self._active_exec += 1
             waiter.future.set_result(None)
 
-    def _release_exec(self, payload_bytes: int) -> None:
+    def _release_exec(self, payload_bytes: int, oversize_bytes: int = 0) -> None:
         self._active_exec = max(0, self._active_exec - 1)
         self._pending_bytes = max(0, self._pending_bytes - payload_bytes)
+        if oversize_bytes > 0:
+            self._oversize_bytes = max(0, self._oversize_bytes - oversize_bytes)
         self._wake_next()
 
     async def drain(self, timeout: float | None = None) -> None:
@@ -135,19 +138,31 @@ class FairInferenceScheduler:
         allow_oversize_when_idle: bool = False,
     ) -> T:
         size = max(0, int(payload_bytes))
+        oversize_bytes = 0
         is_idle = self._active_exec == 0 and self._pending_bytes == 0 and not self._waiters
         if size > self.max_pending_bytes:
             if not (allow_oversize_when_idle and is_idle):
                 raise SchedulerOverloadedError(
                     f"payload_bytes={size} exceeds max_pending_bytes={self.max_pending_bytes}"
                 )
+            oversize_bytes = size
         elif self._pending_bytes + size > self.max_pending_bytes:
-            raise SchedulerOverloadedError("inference pending byte budget exhausted")
+            # While a single idle-admitted oversize background payload is active,
+            # allow normal-sized online queries to wait in the queue (still bounded
+            # by max_queue and regular byte budget) instead of returning 429.
+            regular_pending = max(0, self._pending_bytes - self._oversize_bytes)
+            if not (
+                priority == "online"
+                and self._oversize_bytes > 0
+                and regular_pending + size <= self.max_pending_bytes
+            ):
+                raise SchedulerOverloadedError("inference pending byte budget exhausted")
 
         # Fast path: execution slot immediately available and no one waiting.
         if self._active_exec < self.max_exec and not self._waiters:
             self._active_exec += 1
             self._pending_bytes += size
+            self._oversize_bytes += oversize_bytes
         else:
             if self.queued_count >= self.max_queue:
                 raise SchedulerOverloadedError("inference queue capacity exceeded")
@@ -195,7 +210,7 @@ class FairInferenceScheduler:
                 _ = done.exception()
             if not released:
                 released = True
-                self._release_exec(size)
+                self._release_exec(size, oversize_bytes)
 
         thread_task.add_done_callback(_release_once)
         try:

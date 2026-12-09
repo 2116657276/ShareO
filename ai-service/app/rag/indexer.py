@@ -6,11 +6,12 @@ import time
 from typing import Any
 
 from app.core.embedding import run_embedding
-from app.core.scheduler import FairInferenceScheduler
+from app.core.scheduler import FairInferenceScheduler, SchedulerOverloadedError
 from app.config import settings
 from app.rag.chunking import chunk_text, chunk_version, source_content_hash
 from app.rag.embedding import TextEmbedder
 from app.rag.vectorstore import TextVectorStore
+from app.workers.consumer import DeferTaskError
 
 logger = logging.getLogger(__name__)
 
@@ -51,13 +52,16 @@ class TextIndexer:
         encode_started = time.perf_counter()
         if self.scheduler is not None:
             chunk_bytes = sum(len(chunk.encode("utf-8")) for chunk in chunks)
-            vectors = await self.scheduler.run(
-                run_embedding,
-                self.embedder.embed_documents,
-                chunks,
-                priority="background",
-                payload_bytes=chunk_bytes,
-            )
+            try:
+                vectors = await self.scheduler.run(
+                    run_embedding,
+                    self.embedder.embed_documents,
+                    chunks,
+                    priority="background",
+                    payload_bytes=chunk_bytes,
+                )
+            except SchedulerOverloadedError as exc:
+                raise DeferTaskError(str(exc)) from exc
         else:
             vectors = await asyncio.to_thread(run_embedding, self.embedder.embed_documents, chunks)
         logger.info(

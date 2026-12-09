@@ -15,9 +15,10 @@ from PIL import Image
 
 from app.config import settings
 from app.core.embedding import ImageEmbedder, run_embedding
-from app.core.scheduler import FairInferenceScheduler
+from app.core.scheduler import FairInferenceScheduler, SchedulerOverloadedError
 from app.core.vectorstore import ImageVectorStore, image_payload
 from app.rag.indexer import TextIndexer
+from app.workers.consumer import DeferTaskError
 
 logger = logging.getLogger(__name__)
 
@@ -111,6 +112,8 @@ class ImageIndexer:
             except Exception as exc:
                 errors.append(exc)
         if errors:
+            if all(isinstance(exc, DeferTaskError) for exc in errors):
+                raise errors[0]
             raise RuntimeError(f"{len(errors)} post index operation(s) failed") from errors[0]
 
     def _encode_batch(self, images: list[Image.Image]) -> list[list[float]]:
@@ -191,13 +194,16 @@ class ImageIndexer:
                     )
                     for sub_batch in sub_batches:
                         sub_bytes = sum(len(item) for item in sub_batch)
-                        batch_vectors = await self.scheduler.run(
-                            self._decode_and_encode_raw_batch,
-                            sub_batch,
-                            priority="background",
-                            payload_bytes=sub_bytes,
-                            allow_oversize_when_idle=(len(sub_batch) == 1),
-                        )
+                        try:
+                            batch_vectors = await self.scheduler.run(
+                                self._decode_and_encode_raw_batch,
+                                sub_batch,
+                                priority="background",
+                                payload_bytes=sub_bytes,
+                                allow_oversize_when_idle=(len(sub_batch) == 1),
+                            )
+                        except SchedulerOverloadedError as exc:
+                            raise DeferTaskError(str(exc)) from exc
                         vectors.extend(batch_vectors)
                 else:
                     batch_vectors = await asyncio.to_thread(

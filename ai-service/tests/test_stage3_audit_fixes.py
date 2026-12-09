@@ -530,5 +530,121 @@ async def test_image_indexer_splits_over_budget_microbatch_and_admits_single_lar
             payload_bytes=12_000,
             allow_oversize_when_idle=True,
         )
+
+    # ImageIndexer translates SchedulerOverloadedError -> DeferTaskError so StreamConsumer
+    # keeps the post pending without retry penalty or dead-lettering even after repeated collisions.
+    async with httpx.AsyncClient(transport=httpx.MockTransport(go_transport)) as client:
+        indexer = ImageIndexer(
+            client,
+            FakeEmbedder(),
+            store,
+            go_base_url="http://go.test",
+            internal_token="tok",
+            scheduler=scheduler,
+        )
+        redis = AsyncMock()
+        redis.xpending_range.return_value = [{"times_delivered": 10}]
+        dead_letter = AsyncMock()
+        consumer = StreamConsumer(
+            redis,
+            "shareo:stream:index_post",
+            "ai-workers",
+            "worker-index",
+            max_retries=3,
+            dead_letter_handler=dead_letter,
+        )
+        for _ in range(5):
+            await consumer._process_message(
+                indexer.handle, "3-0", {"action": "upsert", "post_id": "56"}
+            )
+        dead_letter.assert_not_awaited()
+        redis.xack.assert_not_awaited()
     gate.set()
     await t_busy
+
+    # While an idle-admitted oversize image is executing, online queries must queue cleanly
+    # (not fail with 429), while another background payload is still rejected by byte budget.
+    oversize_started = threading.Event()
+    oversize_release = threading.Event()
+
+    def slow_oversize() -> str:
+        oversize_started.set()
+        oversize_release.wait(timeout=2.0)
+        return "oversize-done"
+
+    t_oversize = asyncio.create_task(
+        scheduler.run(
+            slow_oversize,
+            priority="background",
+            payload_bytes=12_000,
+            allow_oversize_when_idle=True,
+        )
+    )
+    await asyncio.to_thread(oversize_started.wait, 2.0)
+
+    t_online = asyncio.create_task(
+        scheduler.run(lambda: "online-ok", priority="online", payload_bytes=200)
+    )
+    await asyncio.sleep(0.02)
+    assert not t_online.done()
+
+    with pytest.raises(SchedulerOverloadedError):
+        await scheduler.run(lambda: None, priority="background", payload_bytes=200)
+
+    oversize_release.set()
+    assert await t_oversize == "oversize-done"
+    assert await t_online == "online-ok"
+    assert scheduler.pending_bytes == 0
+
+
+async def test_stream_consumer_multi_inflight_per_partition_avoids_lock_order_deadlock() -> None:
+    """max_inflight_per_partition > 1 must never deadlock when partition_sem and slots contend."""
+    messages = [
+        ("1-0", {"conversation_id": "1", "message_id": "101"}),
+        ("2-0", {"conversation_id": "1", "message_id": "102"}),
+        ("3-0", {"conversation_id": "1", "message_id": "103"}),
+        ("4-0", {"conversation_id": "1", "message_id": "104"}),
+        ("5-0", {"conversation_id": "2", "message_id": "201"}),
+    ]
+    redis = _InMemoryStreamRedis(messages)
+    # Delay ownership renewal for 1-0 and 2-0 so 3-0/4-0 race ahead to partition_sem.
+    orig_eval = redis.eval
+
+    async def skewed_eval(script, numkeys, stream, group, msg_id, consumer_name):
+        if script == OWNERSHIP_RENEW_SCRIPT and msg_id in {"1-0", "2-0"}:
+            await asyncio.sleep(0.03)
+        return await orig_eval(script, numkeys, stream, group, msg_id, consumer_name)
+
+    redis.eval = skewed_eval
+    consumer = StreamConsumer(
+        redis,
+        "shareo:stream:bot_tasks",
+        "ai-workers",
+        "worker-multi",
+        max_concurrency=3,
+        partition_key="conversation_id",
+        max_inflight_per_partition=2,
+        ownership_heartbeat_ms=50,
+        min_idle_time_ms=500,
+        reclaim_interval_ms=60_000,
+        drain_timeout_seconds=2.0,
+    )
+
+    completed: list[str] = []
+    all_done = asyncio.Event()
+
+    async def handler(msg_id: str, _fields: dict[str, str]) -> None:
+        await asyncio.sleep(0.01)
+        completed.append(msg_id)
+        if len(completed) >= len(messages):
+            all_done.set()
+
+    run_task = asyncio.create_task(consumer.run(handler))
+    try:
+        await asyncio.wait_for(all_done.wait(), timeout=2.0)
+    finally:
+        consumer.stop()
+        await asyncio.wait_for(run_task, timeout=2.0)
+
+    assert set(completed) == {msg_id for msg_id, _ in messages}
+    assert len(redis.acked) == len(messages)

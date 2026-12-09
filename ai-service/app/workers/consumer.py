@@ -279,6 +279,11 @@ class StreamConsumer:
                 if not await self._wait_event_or_stop(prev_partition_done):
                     return
             if partition_sem is not None:
+                if acquired_slot and slots is not None and partition_sem.locked():
+                    # Release the global slot before blocking on partition_sem to enforce
+                    # a single lock order (partition_sem -> slots) and avoid AB-BA deadlock.
+                    slots.release()
+                    acquired_slot = False
                 if not await self._acquire_slot_or_stop(partition_sem):
                     return
                 acquired_partition_sem = True
@@ -523,7 +528,7 @@ class StreamConsumer:
                     start_id=start_id,
                     count=1,
                 )
-            except Exception:
+            except BaseException:
                 slots.release()
                 raise
             next_start_id = self._decode_stream_id(claimed[0])
