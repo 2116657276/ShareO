@@ -219,8 +219,16 @@ Stage 4: 实验驱动的激进压缩与按需存储演进（单因子 A/B 放行
      - 基线 A（`SHAREO_AI_IMAGE_TOWER_IDLE_UNLOAD_SECONDS=0`）：三塔全载后 `ai-service` `docker stats` `484.9 MiB`（闲置 20s 后 `491.7 MiB`），`/proc/1/status` `VmRSS = 546,008 kB`（`533.21 MiB`）、`VmHWM = 582,304 kB`（`568.66 MiB`），四核心服务合计 `537.5 MiB`；
      - 实验 B（`SHAREO_AI_IMAGE_TOWER_IDLE_UNLOAD_SECONDS=15`，用于快速触发同一卸载路径）：三塔全载卸载前 `ai-service` `498.4 MiB`（`VmRSS = 560,132 kB / 547.00 MiB`，`VmHWM = 596,536 kB / 582.55 MiB`，四服务合计 `544.5 MiB`）→ 闲置 `16.9s` 卸载并 `malloc_trim=True` 后降至 **`322.7 MiB`**（净省 **`175.7 MiB / -35.3%`**，`VmRSS = 379,124 kB / 370.24 MiB` 净降 **`176.77 MiB / -32.3%`**，四服务合计降至 **`368.3 MiB`**）；卸载后 `/readyz/image-search` 仍返回 HTTP 200 `ready` 且 `/v1/search/images` 正常命中无需重载；再次触发新图索引冷重载耗时仅 **`107.1 ms`**（首次加载 `141.1 ms`，跳过 SHA-256 校验与 tokenizer 重载），重载后 `ai-service` `451.3 MiB`（`VmRSS = 510,916 kB`，`VmHWM` 维持 `596,536 kB` 未上涨）。
    - **结论**：零精度影响，稳态净省约 `176 MiB` RSS，冷重载仅 `~107 ms`（位于异步图像索引后台路径，不影响在线搜图查询延迟），已在 `deploy/compose.low-memory.yaml` 默认启用 `120` 秒（`config.py` 代码默认维持 `0`）。
-3. **pgvector `halfvec` 分步迁移**：
-   - 优先评估半精度 HNSW 索引 + 原精度重排（压缩索引体量与内存）；验收通过后再评估基础向量列迁为 `halfvec(1024)` / `halfvec(512)`（同步更新 [core/vectorstore.py](../../ai-service/app/core/vectorstore.py) 与 [rag/vectorstore.py](../../ai-service/app/rag/vectorstore.py) 的 schema 校验和 `HalfVector` 读写），并清理旧 `model_revision` 后置过滤。
+3. **pgvector `halfvec` 分步迁移（子阶段 4C，已完成 PG17 A/B 实测并落地表达索引 + 原精度重排，基础列暂不变）**：
+   - **真实 PG17（`pgvector 0.8.7`，低内存参数 `shared_buffers=96MB` / `maintenance_work_mem=32MB`，3,000 条聚类归一化向量 × 50 查询）单因子 A/B 实测**：
+     - **512 维文本（`post_chunk_embeddings`）**：索引体积 `8.20 MB → 4.11 MB`（**-49.85%**）、建索引 `1,512.2 ms → 950.4 ms`（**-37.2%**）、`EXPLAIN` 均值 `0.572 ms → 0.561 ms`（命中 `idx_*_halfvec`）、Recall@10 `0.636 → 0.658`、Recall@20 `0.605 → 0.634`（零退化且略有提升）；
+     - **1024 维图像（`image_embeddings_rn50`）**：索引体积 `24.58 MB → 8.20 MB`（**-66.64%**，单 8 KB 页可容纳更多 `halfvec(1024)` 节点）、建索引 `3,102.9 ms → 1,567.6 ms`（**-49.5%**）、`EXPLAIN` 均值 `1.012 ms → 0.735 ms`（**-27.4%**）、Recall@10 `0.552 → 0.566`、Recall@20 `0.541 → 0.551`；
+     - **512 维图像（`image_embeddings_vit_int8`）**：索引体积 `8.20 MB → 4.10 MB`（**-49.95%**）、建索引 `1,522.2 ms → 1,017.0 ms`（**-33.2%**）、`EXPLAIN` 均值 `0.608 ms → 0.554 ms`（**-8.9%**）、Recall@10 `0.642 → 0.646`、Recall@20 `0.622 → 0.627`；
+     - **`model_revision` 后置过滤核查**：当 50% 行为旧版本时，无 `WHERE` 或显式 `WHERE model_revision = %s` 可避免 `(%s::text IS NULL OR model_revision = %s)` 干扰优化器；在 50% 过滤场景下 `pgvector 0.8.7` 支持 `SET LOCAL hnsw.iterative_scan = relaxed_order`（`vit_512` 过滤后 Recall@10 由 `0.646` 提升至 `0.880`）。
+   - **已落地改造（独立可回滚，不改基础 `embedding vector(D)` 列）**：
+     - 新增增量迁移 [011_stage4c_halfvec_hnsw_indexes.sql](../../migrations/postgres/011_stage4c_halfvec_hnsw_indexes.sql) 并纳入 [bootstrap_postgres.sh](../../scripts/bootstrap_postgres.sh)，将 4 张向量表 HNSW 索引替换为 `(embedding::halfvec(D)) halfvec_cosine_ops`（回滚仅需重建原 `vector_cosine_ops` 索引并删 `*_halfvec`）；
+     - 更新 [core/vectorstore.py](../../ai-service/app/core/vectorstore.py) 与 [rag/vectorstore.py](../../ai-service/app/rag/vectorstore.py) 采用两阶段查询（第一阶段经 `halfvec(D)` HNSW 召回 `max(limit*3, 40)` 候选，第二阶段用基础 `vector(D)` 列精确重排），同时在 `model_revision is None` 时省略 `WHERE` 子句、非空时使用纯等值 `WHERE model_revision = %s`。
+   - **基础列迁移备审结论**：当前 3,000 行下堆表 `vector(512)` 约 `8.60 MB`、`vector(1024)` 约 `16.86 MB`；已通过表达索引节省 50%–67% HNSW 内存/磁盘且保留原精度重排；仅当未来单表向量规模显著增长（如 `>100k` 行）且四套在线评测确认纯 `halfvec` 无召回退化时，再评估将基础 `embedding` 列迁为 `halfvec(D)`。
 4. **实测触发的专项优化**：
    - **R2 配额批量租约预扣**：若压测证实 R2 配额单行更新成为热点，改为内存原子预扣小批次配额（崩溃最多少用极小余额，绝不超额）；
    - **中文关键词 `pg_trgm` 部分 GIN 索引**：仅在目标数据规模与典型中文查询 `EXPLAIN` 证实净收益时启用；

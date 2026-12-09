@@ -4,7 +4,7 @@ from collections.abc import Sequence
 from datetime import datetime
 from typing import Any
 
-from pgvector import Vector
+from pgvector import HalfVector, Vector
 
 from app.config import settings
 from app.core.pgvector import PostgresVectorDatabase
@@ -111,19 +111,59 @@ class ImageVectorStore:
         )
 
     async def search(self, vector: Sequence[float], limit: int) -> list[dict[str, Any]]:
+        requested = int(limit)
+        if requested <= 0:
+            return []
         await self.ensure_collection()
-        query_vector = Vector(list(vector))
-        rows = await self.database.fetch_all(
-            f"""
+        values = list(vector)
+        query_vector = Vector(values)
+        query_half = HalfVector(values)
+        candidate_limit = max(requested * 3, 40)
+        if self.model_revision is None:
+            sql = f"""
+            WITH candidates AS (
+                SELECT image_id, post_id, object_key, created_at, embedding
+                FROM ai.{self.table}
+                ORDER BY (embedding::halfvec({self.dimension})) <=> %s
+                LIMIT %s
+            )
             SELECT image_id, post_id, object_key, created_at,
                    1 - (embedding <=> %s) AS score
-            FROM ai.{self.table}
-            WHERE (%s::text IS NULL OR model_revision = %s)
+            FROM candidates
             ORDER BY embedding <=> %s
             LIMIT %s
-            """,
-            (query_vector, self.model_revision, self.model_revision, query_vector, int(limit)),
-        )
+            """
+            params: tuple[Any, ...] = (
+                query_half,
+                candidate_limit,
+                query_vector,
+                query_vector,
+                requested,
+            )
+        else:
+            sql = f"""
+            WITH candidates AS (
+                SELECT image_id, post_id, object_key, created_at, embedding
+                FROM ai.{self.table}
+                WHERE model_revision = %s
+                ORDER BY (embedding::halfvec({self.dimension})) <=> %s
+                LIMIT %s
+            )
+            SELECT image_id, post_id, object_key, created_at,
+                   1 - (embedding <=> %s) AS score
+            FROM candidates
+            ORDER BY embedding <=> %s
+            LIMIT %s
+            """
+            params = (
+                self.model_revision,
+                query_half,
+                candidate_limit,
+                query_vector,
+                query_vector,
+                requested,
+            )
+        rows = await self.database.fetch_all(sql, params)
         return [
             {
                 "image_id": int(row["image_id"]),

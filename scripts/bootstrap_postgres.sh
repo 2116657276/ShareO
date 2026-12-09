@@ -100,7 +100,8 @@ SQL
     -f "$PROJECT_DIR/migrations/postgres/007_text_chunk_fingerprints.sql" \
     -f "$PROJECT_DIR/migrations/postgres/008_stage1_upload_and_image_indexes.sql" \
     -f "$PROJECT_DIR/migrations/postgres/009_stage2_chat_and_hot_indexes.sql" \
-    -f "$PROJECT_DIR/migrations/postgres/010_stage3_bot_outbox_ordering.sql"
+    -f "$PROJECT_DIR/migrations/postgres/010_stage3_bot_outbox_ordering.sql" \
+    -f "$PROJECT_DIR/migrations/postgres/011_stage4c_halfvec_hnsw_indexes.sql"
 
 "${admin_env[@]}" psql "${admin_args[@]}" --dbname "$PG_DATABASE" --quiet --set=ON_ERROR_STOP=1 \
     -v db_name="$PG_DATABASE" -v app_role="$APP_ROLE" -v ai_role="$AI_ROLE" <<'SQL' >/dev/null

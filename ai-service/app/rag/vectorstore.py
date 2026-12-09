@@ -4,7 +4,7 @@ import uuid
 from collections.abc import Sequence
 from typing import Any
 
-from pgvector import Vector
+from pgvector import HalfVector, Vector
 
 from app.core.pgvector import PostgresVectorDatabase
 
@@ -133,17 +133,29 @@ class TextVectorStore:
         )
 
     async def search(self, vector: Sequence[float], limit: int) -> list[dict[str, Any]]:
+        requested = int(limit)
+        if requested <= 0:
+            return []
         await self.ensure_collection()
-        query_vector = Vector(list(vector))
+        values = list(vector)
+        query_vector = Vector(values)
+        query_half = HalfVector(values)
+        candidate_limit = max(requested * 3, 40)
         rows = await self.database.fetch_all(
-            """
+            f"""
+            WITH candidates AS (
+                SELECT post_id, chunk_id, chunk_text, embedding
+                FROM ai.post_chunk_embeddings
+                ORDER BY (embedding::halfvec({VECTOR_SIZE})) <=> %s
+                LIMIT %s
+            )
             SELECT post_id, chunk_id, chunk_text,
                    1 - (embedding <=> %s) AS score
-            FROM ai.post_chunk_embeddings
+            FROM candidates
             ORDER BY embedding <=> %s
             LIMIT %s
             """,
-            (query_vector, query_vector, int(limit)),
+            (query_half, candidate_limit, query_vector, query_vector, requested),
         )
         return [
             {
