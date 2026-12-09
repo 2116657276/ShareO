@@ -130,9 +130,9 @@ Go、AI 和 MinIO 镜像的运行身份为 UID/GID `10001:10001`，运行日志�
 
 ## 低内存 VPS 部署
 
-> 分阶段性能与激进资源优化计划（方案 A+）见 [低内存与性能深度优化设计](../design/low-memory-optimization.md) 与 [ADR-010](../adr/ADR-010-low-memory-performance-architecture.md)。当前 **Stage 0 静态基线、Stage 1 与 Stage 2 已实施**：
-> - `deploy/compose.low-memory.yaml` 默认启用 PG 低内存/低 WAL（`shared_buffers=96MB`、`max_connections=25`、`max_wal_size=256MB`、`wal_compression=lz4`）、Redis 48 MB `volatile-lru` 与 AOF 重写、连接池/日志环境变量（`SHAREO_DB_MAX_OPEN_CONNS=10`、`SHAREO_REDIS_POOL_SIZE=8`、`SHAREO_LOG_LEVEL=info`、`SHAREO_DISABLE_ACCESS_LOG=true`），全部容器统一启用 `json-file` 日志轮转（`10m × 3`）。
-> - 对象清理改由 `upload_cleanup_tasks` 持久重试；Redis Streams 由后台执行消费组安全 `XTRIM MINID` 裁剪；会话未读计数与热点索引由 `009_stage2_chat_and_hot_indexes.sql` 维护（上线前须先执行 `scripts/bootstrap_postgres.sh` 应用 `007`–`009` 迁移）。
+> 分阶段性能与激进资源优化计划（方案 A+）见 [低内存与性能深度优化设计](../design/low-memory-optimization.md) 与 [ADR-010](../adr/ADR-010-low-memory-performance-architecture.md)。当前 **Stage 0 静态基线与 Stage 1–4 已实施**：
+> - `deploy/compose.low-memory.yaml` 默认启用 PG 低内存/低 WAL（`shared_buffers=96MB`、`max_connections=25`、`max_wal_size=256MB`、`wal_compression=lz4`）、Redis 48 MB `volatile-lru` 与 AOF 重写、连接池/日志环境变量（`SHAREO_DB_MAX_OPEN_CONNS=10`、`SHAREO_REDIS_POOL_SIZE=8`、`SHAREO_LOG_LEVEL=info`、`SHAREO_DISABLE_ACCESS_LOG=true`）与 AI 图像塔空闲卸载（`SHAREO_AI_IMAGE_TOWER_IDLE_UNLOAD_SECONDS=120`），全部容器统一启用 `json-file` 日志轮转（`10m × 3`）。
+> - 对象清理改由 `upload_cleanup_tasks` 持久重试；Redis Streams 由后台执行消费组安全 `XTRIM MINID` 裁剪；会话未读计数、Bot outbox 终态索引与 `halfvec` HNSW 表达索引由 `009`–`011` 维护（上线前须先执行 `scripts/bootstrap_postgres.sh` 应用 `007`–`011` 迁移）。
 > - Go 运行镜像已切换为内嵌静态资源的 `FROM scratch`（内置 `-healthcheck` 与可写 `/tmp`）；多实例水平扩展时须显式配置 `SHAREO_MULTI_NODE_PRESENCE=true`。
 
 低内存配置保留原有 Web、Bot、正文检索及语义搜图。建议先用 RN50，并在新部署前测量整栈

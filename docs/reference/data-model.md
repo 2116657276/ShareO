@@ -1,6 +1,6 @@
 # 数据模型参考
 
-> 结构事实源：`migrations/postgres/001_schema.sql` 至 `009_stage2_chat_and_hot_indexes.sql`（含 `005_image_embedding_backends.sql`、`006_r2_usage.sql`、`007_text_chunk_fingerprints.sql`、`008_stage1_upload_and_image_indexes.sql`、`009_stage2_chat_and_hot_indexes.sql`）
+> 结构事实源：`migrations/postgres/001_schema.sql` 至 `011_stage4c_halfvec_hnsw_indexes.sql`（含 `005_image_embedding_backends.sql`、`006_r2_usage.sql`、`007_text_chunk_fingerprints.sql`、`008_stage1_upload_and_image_indexes.sql`、`009_stage2_chat_and_hot_indexes.sql`、`010_stage3_bot_outbox_ordering.sql`、`011_stage4c_halfvec_hnsw_indexes.sql`）
 
 这些脚本是按文件名顺序执行的 PostgreSQL 初始化/增量脚本。当前仓库尚未提供带版本表、校验和和回滚记录的迁移执行器，因此升级、重复执行和生产变更不能仅凭本页表结构说明判断。
 

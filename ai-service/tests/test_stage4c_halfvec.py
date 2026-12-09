@@ -40,6 +40,13 @@ async def test_text_store_search_uses_halfvec_candidate_and_exact_rerank():
     assert isinstance(params[2], Vector)
     assert isinstance(params[3], Vector)
     assert params[4] == 10
+    assert database.fetch_all.call_args.kwargs == {}
+
+    # When candidate_limit > 40, raise hnsw.ef_search locally so HNSW does not truncate at 40.
+    await store.search([1.0] * 512, 20)
+    assert database.fetch_all.call_args.kwargs == {
+        "local_settings": [("hnsw.ef_search", "60")]
+    }
 
 
 @pytest.mark.asyncio
@@ -60,6 +67,9 @@ async def test_image_store_search_uses_halfvec_and_clean_revision_filter(monkeyp
     assert isinstance(params_no_rev[0], HalfVector)
     assert params_no_rev[1] == 60  # max(20 * 3, 40)
     assert params_no_rev[4] == 20
+    assert database.fetch_all.call_args.kwargs == {
+        "local_settings": [("hnsw.ef_search", "60")]
+    }
 
     store_with_rev = ImageVectorStore(database, model_revision="rev-42")
     await store_with_rev.search([1.0] * 1024, 5)
@@ -70,6 +80,17 @@ async def test_image_store_search_uses_halfvec_and_clean_revision_filter(monkeyp
     assert isinstance(params_with_rev[1], HalfVector)
     assert params_with_rev[2] == 40
     assert params_with_rev[5] == 5
+    assert database.fetch_all.call_args.kwargs == {
+        "local_settings": [("hnsw.iterative_scan", "relaxed_order")]
+    }
+
+    await store_with_rev.search([1.0] * 1024, 20)
+    assert database.fetch_all.call_args.kwargs == {
+        "local_settings": [
+            ("hnsw.ef_search", "60"),
+            ("hnsw.iterative_scan", "relaxed_order"),
+        ]
+    }
 
 
 @pytest.mark.integration
@@ -170,6 +191,73 @@ async def test_halfvec_hnsw_indexes_exist_and_rerank_ordering_is_exact(monkeypat
         )
         img_hits = await img_store.search(q.tolist(), 5)
         assert [h["image_id"] for h in img_hits] == [base_post_id + 2]
+
+        # Verify HNSW ef_search + iterative_scan prevent silent truncation at 40 rows
+        # when limit > 40 or when filtering by model_revision under forced HNSW scan.
+        rng = np.random.default_rng(7)
+        bulk_vecs = rng.normal(size=(200, 512)).astype(np.float32)
+        bulk_vecs /= np.linalg.norm(bulk_vecs, axis=1, keepdims=True)
+        bulk_points = [
+            {
+                "image_id": base_post_id + 100 + i,
+                "vector": bulk_vecs[i].tolist(),
+                "payload": image_payload(
+                    base_post_id,
+                    base_post_id + 100 + i,
+                    f"bulk-{i}.jpg",
+                    now,
+                    "rev-4c-old" if i < 160 else "rev-4c-new",
+                ),
+            }
+            for i in range(200)
+        ]
+        await img_store.upsert(bulk_points)
+
+        # Unfiltered limit=60 with forced HNSW scan must not truncate to ef_search=40.
+        rows_unfiltered = await database.fetch_all(
+            """
+            WITH candidates AS (
+                SELECT image_id, post_id, object_key, created_at, embedding
+                FROM ai.image_embeddings_vit_int8
+                ORDER BY (embedding::halfvec(512)) <=> %s
+                LIMIT %s
+            )
+            SELECT image_id, post_id, object_key, created_at, 1 - (embedding <=> %s) AS score
+            FROM candidates
+            ORDER BY embedding <=> %s
+            LIMIT %s
+            """,
+            (HalfVector(q.tolist()), 180, Vector(q.tolist()), Vector(q.tolist()), 60),
+            local_settings=[("enable_seqscan", "off"), ("hnsw.ef_search", "180")],
+        )
+        assert len(rows_unfiltered) == 60
+
+        # Filtered limit=20 (41 matching rows out of 202) with forced HNSW scan + relaxed_order.
+        rows_filtered = await database.fetch_all(
+            """
+            WITH candidates AS (
+                SELECT image_id, post_id, object_key, created_at, embedding
+                FROM ai.image_embeddings_vit_int8
+                WHERE model_revision = %s
+                ORDER BY (embedding::halfvec(512)) <=> %s
+                LIMIT %s
+            )
+            SELECT image_id, post_id, object_key, created_at, 1 - (embedding <=> %s) AS score
+            FROM candidates
+            ORDER BY embedding <=> %s
+            LIMIT %s
+            """,
+            ("rev-4c-new", HalfVector(q.tolist()), 60, Vector(q.tolist()), Vector(q.tolist()), 20),
+            local_settings=[
+                ("enable_seqscan", "off"),
+                ("hnsw.ef_search", "60"),
+                ("hnsw.iterative_scan", "relaxed_order"),
+            ],
+        )
+        assert len(rows_filtered) == 20
+        # Exercise actual store.search() paths with candidate_limit > 40 on real PG17.
+        assert len(await ImageVectorStore(database, model_revision=None).search(q.tolist(), 60)) == 60
+        assert len(await img_store.search(q.tolist(), 20)) == 20
     finally:
         await database.execute(
             "DELETE FROM ai.post_chunk_embeddings WHERE post_id = %s", (base_post_id,)

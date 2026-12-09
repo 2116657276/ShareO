@@ -14,6 +14,7 @@ import hashlib
 import json
 import shutil
 import sys
+import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -80,81 +81,106 @@ def quantize_text_bundle(
         cache_dir=str(source),
         model_name=model_name,
     )
-    if output.exists():
-        if not overwrite:
-            raise FileExistsError(f"Output directory already exists: {output} (use --overwrite)")
-        shutil.rmtree(output)
-    output.mkdir(parents=True, exist_ok=True)
-
-    target_onnx = output / "model.onnx"
-    target_tokenizer = output / "tokenizer.json"
-
-    quantize_dynamic(
-        model_input=str(source_onnx),
-        model_output=str(target_onnx),
-        weight_type=_WEIGHT_TYPES[weight_type],
-        per_channel=per_channel,
-        op_types_to_quantize=op_types,
-        extra_options={"DefaultTensorType": onnx.TensorProto.FLOAT},
-    )
-    shutil.copy2(source_tokenizer, target_tokenizer)
-
-    files = {
-        target_onnx.name: _sha256_file(target_onnx),
-        target_tokenizer.name: _sha256_file(target_tokenizer),
-    }
-    manifest = {
-        "model_name": model_name,
-        "quantization": "dynamic-int8",
-        "weight_type": weight_type,
-        "per_channel": per_channel,
-        "op_types_to_quantize": op_types if op_types is not None else "default",
-        "source_model_file": source_onnx.name,
-        "source_model_sha256": _sha256_file(source_onnx),
-        "files": files,
-    }
-    manifest_path = output / "manifest.json"
-    manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-
-    # Verify numerical alignment through the exact runtime OnnxTextModel loader.
-    fp32_model = OnnxTextModel(model_name=model_name, artifact_dir=str(source_root), threads=1)
-    int8_model = OnnxTextModel(model_name=model_name, artifact_dir=str(output), threads=1)
-    texts = [text for _, text in VERIFICATION_SAMPLES]
-    fp32_vecs = np.asarray(list(fp32_model.passage_embed(texts, batch_size=8)), dtype=np.float32)
-    int8_vecs = np.asarray(list(int8_model.passage_embed(texts, batch_size=8)), dtype=np.float32)
-
-    cosines = np.sum(fp32_vecs * int8_vecs, axis=1)
-    max_abs_err = float(np.max(np.abs(fp32_vecs - int8_vecs)))
-    min_cos = float(np.min(cosines))
-    mean_cos = float(np.mean(cosines))
-    non_empty_cosines = [
-        float(c)
-        for (label, text), c in zip(VERIFICATION_SAMPLES, cosines, strict=True)
-        if text.strip()
-    ]
-    min_cos_non_empty = min(non_empty_cosines) if non_empty_cosines else min_cos
-
-    if min_cos < min_cosine:
-        worst_idx = int(np.argmin(cosines))
-        worst_label = VERIFICATION_SAMPLES[worst_idx][0]
+    resolved_source = source_root.resolve()
+    resolved_output = output.resolve()
+    if (
+        resolved_output == resolved_source
+        or resolved_output in resolved_source.parents
+        or resolved_source in resolved_output.parents
+    ):
         raise ValueError(
-            f"Dynamic INT8 verification failed: min_cos={min_cos:.6f} < {min_cosine:.6f} "
-            f"(worst sample={worst_label})"
+            f"Output directory must not overlap source directory: output={output}, source={source_root}"
         )
-    if min_cos_non_empty < min_non_empty_cosine:
-        raise ValueError(
-            f"Dynamic INT8 non-empty verification failed: "
-            f"min_cos_non_empty={min_cos_non_empty:.6f} < {min_non_empty_cosine:.6f}"
+    if output.exists() and not overwrite:
+        raise FileExistsError(f"Output directory already exists: {output} (use --overwrite)")
+
+    output.parent.mkdir(parents=True, exist_ok=True)
+    staging_dir = Path(tempfile.mkdtemp(dir=output.parent, prefix=f".{output.name}.tmp."))
+    try:
+        target_onnx = staging_dir / "model.onnx"
+        target_tokenizer = staging_dir / "tokenizer.json"
+
+        quantize_dynamic(
+            model_input=str(source_onnx),
+            model_output=str(target_onnx),
+            weight_type=_WEIGHT_TYPES[weight_type],
+            per_channel=per_channel,
+            op_types_to_quantize=op_types,
+            extra_options={"DefaultTensorType": onnx.TensorProto.FLOAT},
         )
+        shutil.copy2(source_tokenizer, target_tokenizer)
+
+        files = {
+            target_onnx.name: _sha256_file(target_onnx),
+            target_tokenizer.name: _sha256_file(target_tokenizer),
+        }
+        manifest = {
+            "model_name": model_name,
+            "quantization": "dynamic-int8",
+            "weight_type": weight_type,
+            "per_channel": per_channel,
+            "op_types_to_quantize": op_types if op_types is not None else "default",
+            "source_model_file": source_onnx.name,
+            "source_model_sha256": _sha256_file(source_onnx),
+            "files": files,
+        }
+        manifest_path = staging_dir / "manifest.json"
+        manifest_path.write_text(
+            json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        )
+
+        # Verify numerical alignment through the exact runtime OnnxTextModel loader
+        # before publishing the bundle to the final output directory.
+        fp32_model = OnnxTextModel(model_name=model_name, artifact_dir=str(source_root), threads=1)
+        int8_model = OnnxTextModel(model_name=model_name, artifact_dir=str(staging_dir), threads=1)
+        texts = [text for _, text in VERIFICATION_SAMPLES]
+        fp32_vecs = np.asarray(
+            list(fp32_model.passage_embed(texts, batch_size=8)), dtype=np.float32
+        )
+        int8_vecs = np.asarray(
+            list(int8_model.passage_embed(texts, batch_size=8)), dtype=np.float32
+        )
+
+        cosines = np.sum(fp32_vecs * int8_vecs, axis=1)
+        max_abs_err = float(np.max(np.abs(fp32_vecs - int8_vecs)))
+        min_cos = float(np.min(cosines))
+        mean_cos = float(np.mean(cosines))
+        non_empty_cosines = [
+            float(c)
+            for (label, text), c in zip(VERIFICATION_SAMPLES, cosines, strict=True)
+            if text.strip()
+        ]
+        min_cos_non_empty = min(non_empty_cosines) if non_empty_cosines else min_cos
+
+        if min_cos < min_cosine:
+            worst_idx = int(np.argmin(cosines))
+            worst_label = VERIFICATION_SAMPLES[worst_idx][0]
+            raise ValueError(
+                f"Dynamic INT8 verification failed: min_cos={min_cos:.6f} < {min_cosine:.6f} "
+                f"(worst sample={worst_label})"
+            )
+        if min_cos_non_empty < min_non_empty_cosine:
+            raise ValueError(
+                f"Dynamic INT8 non-empty verification failed: "
+                f"min_cos_non_empty={min_cos_non_empty:.6f} < {min_non_empty_cosine:.6f}"
+            )
+
+        int8_bytes = target_onnx.stat().st_size
+        if output.exists():
+            shutil.rmtree(output)
+        shutil.move(str(staging_dir), str(output))
+    except BaseException:
+        shutil.rmtree(staging_dir, ignore_errors=True)
+        raise
 
     summary = {
         "source_root": str(source_root),
         "output": str(output),
         "manifest_revision": int8_model.manifest_revision,
         "fp32_bytes": source_onnx.stat().st_size,
-        "int8_bytes": target_onnx.stat().st_size,
+        "int8_bytes": int8_bytes,
         "size_reduction_pct": round(
-            (1.0 - target_onnx.stat().st_size / source_onnx.stat().st_size) * 100.0, 2
+            (1.0 - int8_bytes / source_onnx.stat().st_size) * 100.0, 2
         ),
         "sample_count": len(VERIFICATION_SAMPLES),
         "min_cos": round(min_cos, 6),

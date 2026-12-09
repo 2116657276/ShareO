@@ -141,8 +141,7 @@ class TextVectorStore:
         query_vector = Vector(values)
         query_half = HalfVector(values)
         candidate_limit = max(requested * 3, 40)
-        rows = await self.database.fetch_all(
-            f"""
+        sql = f"""
             WITH candidates AS (
                 SELECT post_id, chunk_id, chunk_text, embedding
                 FROM ai.post_chunk_embeddings
@@ -154,9 +153,16 @@ class TextVectorStore:
             FROM candidates
             ORDER BY embedding <=> %s
             LIMIT %s
-            """,
-            (query_half, candidate_limit, query_vector, query_vector, requested),
-        )
+            """
+        params = (query_half, candidate_limit, query_vector, query_vector, requested)
+        if candidate_limit > 40:
+            rows = await self.database.fetch_all(
+                sql,
+                params,
+                local_settings=[("hnsw.ef_search", str(min(candidate_limit, 1000)))],
+            )
+        else:
+            rows = await self.database.fetch_all(sql, params)
         return [
             {
                 "post_id": int(row["post_id"]),

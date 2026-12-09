@@ -227,7 +227,7 @@ Stage 4: 实验驱动的激进压缩与按需存储演进（4A/4B/4C） [4A 120s
      - **`model_revision` 后置过滤核查**：当 50% 行为旧版本时，无 `WHERE` 或显式 `WHERE model_revision = %s` 可避免 `(%s::text IS NULL OR model_revision = %s)` 干扰优化器；在 50% 过滤场景下 `pgvector 0.8.7` 支持 `SET LOCAL hnsw.iterative_scan = relaxed_order`（`vit_512` 过滤后 Recall@10 由 `0.646` 提升至 `0.880`）。
    - **已落地改造（独立可回滚，不改基础 `embedding vector(D)` 列）**：
      - 新增增量迁移 [011_stage4c_halfvec_hnsw_indexes.sql](../../migrations/postgres/011_stage4c_halfvec_hnsw_indexes.sql) 并纳入 [bootstrap_postgres.sh](../../scripts/bootstrap_postgres.sh)，将 4 张向量表 HNSW 索引替换为 `(embedding::halfvec(D)) halfvec_cosine_ops`（回滚仅需重建原 `vector_cosine_ops` 索引并删 `*_halfvec`）；
-     - 更新 [core/vectorstore.py](../../ai-service/app/core/vectorstore.py) 与 [rag/vectorstore.py](../../ai-service/app/rag/vectorstore.py) 采用两阶段查询（第一阶段经 `halfvec(D)` HNSW 召回 `max(limit*3, 40)` 候选，第二阶段用基础 `vector(D)` 列精确重排），同时在 `model_revision is None` 时省略 `WHERE` 子句、非空时使用纯等值 `WHERE model_revision = %s`。
+     - 更新 [core/vectorstore.py](../../ai-service/app/core/vectorstore.py) 与 [rag/vectorstore.py](../../ai-service/app/rag/vectorstore.py) 采用两阶段查询（第一阶段经 `halfvec(D)` HNSW 召回 `max(limit*3, 40)` 候选，第二阶段用基础 `vector(D)` 列精确重排），同时在 `model_revision is None` 时省略 `WHERE` 子句、非空时使用纯等值 `WHERE model_revision = %s`；当 `candidate_limit > 40` 时事务内局部抬升 `hnsw.ef_search = min(candidate_limit, 1000)`，当按 `model_revision` 过滤时局部开启 `hnsw.iterative_scan = relaxed_order`，避免默认 `ef_search=40` 导致候选截断。
    - **基础列迁移备审结论**：当前 3,000 行下堆表 `vector(512)` 约 `8.60 MB`、`vector(1024)` 约 `16.86 MB`；已通过表达索引节省 50%–67% HNSW 内存/磁盘且保留原精度重排；仅当未来单表向量规模显著增长（如 `>100k` 行）且四套在线评测确认纯 `halfvec` 无召回退化时，再评估将基础 `embedding` 列迁为 `halfvec(D)`。
 4. **实测触发的专项优化（本轮暂不实施，留作按需触发项）**：
    - **R2 配额批量租约预扣**：若压测证实 R2 配额单行更新成为热点，改为内存原子预扣小批次配额（崩溃最多少用极小余额，绝不超额）；

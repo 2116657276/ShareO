@@ -119,6 +119,9 @@ class ImageVectorStore:
         query_vector = Vector(values)
         query_half = HalfVector(values)
         candidate_limit = max(requested * 3, 40)
+        local_settings: list[tuple[str, str]] = []
+        if candidate_limit > 40:
+            local_settings.append(("hnsw.ef_search", str(min(candidate_limit, 1000))))
         if self.model_revision is None:
             sql = f"""
             WITH candidates AS (
@@ -141,6 +144,7 @@ class ImageVectorStore:
                 requested,
             )
         else:
+            local_settings.append(("hnsw.iterative_scan", "relaxed_order"))
             sql = f"""
             WITH candidates AS (
                 SELECT image_id, post_id, object_key, created_at, embedding
@@ -163,7 +167,10 @@ class ImageVectorStore:
                 query_vector,
                 requested,
             )
-        rows = await self.database.fetch_all(sql, params)
+        if local_settings:
+            rows = await self.database.fetch_all(sql, params, local_settings=local_settings)
+        else:
+            rows = await self.database.fetch_all(sql, params)
         return [
             {
                 "image_id": int(row["image_id"]),
