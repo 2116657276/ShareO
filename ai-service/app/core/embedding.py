@@ -73,7 +73,10 @@ class ImageEmbedder:
         return str(self._device)
 
     def _resolve_device(self) -> Any:
-        import torch
+        try:
+            import torch
+        except ModuleNotFoundError:
+            return self.requested_device if self.requested_device != "auto" else "cpu"
 
         if settings.low_memory:
             torch.set_num_threads(1)

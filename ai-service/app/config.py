@@ -26,8 +26,10 @@ class Settings(BaseSettings):
     embedding_warmup: bool = True
     image_collection: str = "images"
     text_embedding_model: str = "BAAI/bge-small-zh-v1.5"
+    text_artifact_dir: str = ""
     text_model_cache_dir: str = ""
     text_collection: str = "post_chunks"
+    onnx_intra_op_threads: int = 0
     chunk_size: int = 400
     chunk_overlap: int = 80
     rag_top_k: int = 15
