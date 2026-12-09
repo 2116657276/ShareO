@@ -19,6 +19,7 @@ from typing import Any
 import numpy as np
 
 from app.config import settings
+from app.core.query_cache import QueryEmbeddingCache, default_query_cache
 
 logger = logging.getLogger(__name__)
 
@@ -203,6 +204,7 @@ class TextEmbedder:
         batch_size: int | None = None,
         model_revision: str | None = None,
         artifact_dir: str | None = None,
+        query_cache: QueryEmbeddingCache | None = None,
     ) -> None:
         self.model_name = model_name or settings.text_embedding_model
         self.revision = model_revision or self.model_name
@@ -211,6 +213,7 @@ class TextEmbedder:
         self.cache_dir = cache_dir if cache_dir is not None else configured_cache
         self._model_factory = model_factory
         self._batch_size = batch_size
+        self._query_cache = query_cache if query_cache is not None else default_query_cache
         self._model: Any = None
         self._state = "idle"
         self._error = ""
@@ -311,10 +314,29 @@ class TextEmbedder:
         return vectors
 
     def embed_query(self, question: str) -> list[float]:
+        # Only use process-wide query cache when using real ONNX model (not injected test mocks)
+        use_cache = self._model_factory is None
+        if use_cache:
+            cached = self._query_cache.get(
+                backend=f"text:{self.model_name}",
+                revision=self.revision,
+                preprocess_ver="v1",
+                query=question,
+            )
+            if cached is not None:
+                return cached
         started = time.perf_counter()
         self._load()
         vector = next(iter(self._model.query_embed([question])))
         result = self._normalized(vector)
+        if use_cache:
+            self._query_cache.put(
+                backend=f"text:{self.model_name}",
+                revision=self.revision,
+                preprocess_ver="v1",
+                query=question,
+                vector=result,
+            )
         logger.info(
             "text query encode complete length=%d duration_ms=%.1f",
             len(question),

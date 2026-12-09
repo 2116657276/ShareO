@@ -1,10 +1,13 @@
-"""Idempotent post image indexing worker."""
+"""Idempotent post image indexing worker with medium-first fetch, JPEG draft, and pipelining."""
+
+from __future__ import annotations
 
 import asyncio
 import logging
+import posixpath
 import time
-from io import BytesIO
 from collections.abc import Awaitable, Callable
+from io import BytesIO
 from typing import Any
 
 import httpx
@@ -12,10 +15,35 @@ from PIL import Image
 
 from app.config import settings
 from app.core.embedding import ImageEmbedder, run_embedding
+from app.core.scheduler import FairInferenceScheduler
 from app.core.vectorstore import ImageVectorStore, image_payload
 from app.rag.indexer import TextIndexer
 
 logger = logging.getLogger(__name__)
+
+_DRAFT_TARGET_SIZE = (224, 224)
+
+
+def preferred_medium_image_url(image_url: str) -> str | None:
+    """Derive the medium JPEG URL when the payload references original/thumb.
+
+    Go pre-warms the immutable hot image cache with `posts/medium/<date>/<uuid>.jpg`
+    on upload, so fetching `medium` first incurs 0 R2 reads while preserving aspect ratio.
+    """
+    for variant in ("/posts/original/", "/posts/thumb/"):
+        if variant in image_url:
+            replaced = image_url.replace(variant, "/posts/medium/", 1)
+            stem, _ = posixpath.splitext(replaced)
+            return f"{stem}.jpg"
+    return None
+
+
+def decode_image_for_indexing(raw: bytes) -> Image.Image:
+    """Decode raw image bytes to RGB, using libjpeg DCT draft scaling for JPEGs."""
+    with Image.open(BytesIO(raw)) as source:
+        if source.format == "JPEG":
+            source.draft("RGB", _DRAFT_TARGET_SIZE)
+        return source.convert("RGB")
 
 
 class ImageIndexer:
@@ -27,6 +55,7 @@ class ImageIndexer:
         text_indexer: TextIndexer | None = None,
         go_base_url: str | None = None,
         internal_token: str | None = None,
+        scheduler: FairInferenceScheduler | None = None,
     ):
         self.http = http_client
         self.embedder = embedder
@@ -36,6 +65,7 @@ class ImageIndexer:
         self.internal_token = (
             internal_token if internal_token is not None else settings.internal_token
         )
+        self.scheduler = scheduler
 
     async def _delete_post(self, post_id: int) -> None:
         operations = [lambda: self.vector_store.delete_post(post_id)]
@@ -62,6 +92,43 @@ class ImageIndexer:
             for image in images:
                 image.close()
 
+    async def _download_image_bytes(self, image_url: str) -> bytes:
+        medium_url = preferred_medium_image_url(image_url)
+        if medium_url and medium_url != image_url:
+            try:
+                med_resp = await self.http.get(f"{self.go_base_url}{medium_url}", timeout=30.0)
+                if med_resp.status_code == 200:
+                    return med_resp.content
+            except httpx.HTTPError:
+                pass
+        response = await self.http.get(f"{self.go_base_url}{image_url}", timeout=30.0)
+        response.raise_for_status()
+        return response.content
+
+    async def _fetch_batch_bytes(self, batch_meta: list[dict[str, Any]]) -> list[bytes]:
+        return list(
+            await asyncio.gather(
+                *(self._download_image_bytes(img["image_url"]) for img in batch_meta)
+            )
+        )
+
+    def _decode_and_encode_raw_batch(self, raw_items: list[bytes]) -> list[list[float]]:
+        decoded: list[Image.Image] = []
+        try:
+            for raw in raw_items:
+                decoded.append(decode_image_for_indexing(raw))
+            batch = decoded
+            decoded = []
+            return self._encode_batch(batch)
+        finally:
+            for img in decoded:
+                img.close()
+
+    def _micro_batch_size(self) -> int:
+        if settings.low_memory:
+            return min(2, max(1, settings.embedding_batch_size))
+        return max(1, min(4, settings.embedding_batch_size))
+
     async def _replace_images(self, post_id: int, payload: dict[str, Any], started: float) -> None:
         images = payload.get("images", [])
         if not images:
@@ -74,24 +141,40 @@ class ImageIndexer:
             )
             return
 
-        vectors = []
-        batch_size = 1 if settings.low_memory else settings.embedding_batch_size
-        for batch_start in range(0, len(images), batch_size):
-            loaded: list[Image.Image] = []
-            try:
-                for image in images[batch_start : batch_start + batch_size]:
-                    response = await self.http.get(
-                        f"{self.go_base_url}{image['image_url']}", timeout=30.0
+        batch_size = self._micro_batch_size()
+        batches = [images[i : i + batch_size] for i in range(0, len(images), batch_size)]
+
+        # Download/inference pipeline: prefetch next micro-batch while current batch encodes.
+        vectors: list[list[float]] = []
+        prefetch_task: asyncio.Task[list[bytes]] | None = asyncio.create_task(
+            self._fetch_batch_bytes(batches[0])
+        )
+        try:
+            for idx in range(len(batches)):
+                raw_batch = await prefetch_task
+                if idx + 1 < len(batches):
+                    prefetch_task = asyncio.create_task(self._fetch_batch_bytes(batches[idx + 1]))
+                else:
+                    prefetch_task = None
+
+                batch_bytes = sum(len(item) for item in raw_batch)
+                if self.scheduler is not None:
+                    batch_vectors = await self.scheduler.run(
+                        self._decode_and_encode_raw_batch,
+                        raw_batch,
+                        priority="background",
+                        payload_bytes=batch_bytes,
                     )
-                    response.raise_for_status()
-                    with Image.open(BytesIO(response.content)) as source:
-                        loaded.append(source.convert("RGB"))
-                batch = loaded
-                loaded = []
-                vectors.extend(await asyncio.to_thread(self._encode_batch, batch))
-            finally:
-                for image in loaded:
-                    image.close()
+                else:
+                    batch_vectors = await asyncio.to_thread(
+                        self._decode_and_encode_raw_batch, raw_batch
+                    )
+                vectors.extend(batch_vectors)
+        finally:
+            if prefetch_task is not None and not prefetch_task.done():
+                prefetch_task.cancel()
+                await asyncio.gather(prefetch_task, return_exceptions=True)
+
         if len(vectors) != len(images):
             raise RuntimeError("embedding count does not match image count")
         points = [

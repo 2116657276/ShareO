@@ -1,0 +1,178 @@
+"""Async bounded fair inference scheduler with online priority and wait aging.
+
+Separates:
+- execution slots (`max_exec`)
+- queued waiters (`max_queue`)
+- pending byte budget (`max_pending_bytes`)
+
+Online queries are prioritized over background indexing, while aging ensures
+background tasks cannot starve under sustained online traffic. When a running
+request is cancelled, its execution slot and byte budget are NOT released until
+the underlying worker thread actually completes.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import Any, Literal, TypeVar
+
+T = TypeVar("T")
+
+PriorityClass = Literal["online", "background"]
+
+_BASE_PRIORITY: dict[PriorityClass, float] = {
+    "online": 0.0,
+    "background": 10.0,
+}
+
+
+class SchedulerOverloadedError(RuntimeError):
+    """Raised when the inference queue depth or byte budget is exhausted."""
+
+
+@dataclass
+class _Waiter:
+    priority: PriorityClass
+    enqueued_at: float
+    seq: int
+    payload_bytes: int
+    future: asyncio.Future[None]
+    cancelled: bool = False
+    granted: bool = False
+    meta: dict[str, Any] = field(default_factory=dict)
+
+    def effective_score(self, now: float, aging_interval: float) -> tuple[float, int]:
+        base = _BASE_PRIORITY[self.priority]
+        if self.priority == "background" and aging_interval > 0:
+            waited = max(0.0, now - self.enqueued_at)
+            # Every aging_interval seconds improves priority by 1, allowing
+            # long-waiting background tasks to eventually outrank new online tasks.
+            base -= waited / aging_interval
+        return (base, self.seq)
+
+
+class FairInferenceScheduler:
+    """Bounded async admission controller for CPU-bound inference threads."""
+
+    def __init__(
+        self,
+        *,
+        max_exec: int = 1,
+        max_queue: int = 32,
+        max_pending_bytes: int = 32 * 1024 * 1024,
+        aging_interval_seconds: float = 2.0,
+    ) -> None:
+        self.max_exec = max(1, int(max_exec))
+        self.max_queue = max(1, int(max_queue))
+        self.max_pending_bytes = max(1024, int(max_pending_bytes))
+        self.aging_interval_seconds = max(0.001, float(aging_interval_seconds))
+
+        self._active_exec = 0
+        self._pending_bytes = 0
+        self._seq = 0
+        self._waiters: list[_Waiter] = []
+
+    @property
+    def active_exec(self) -> int:
+        return self._active_exec
+
+    @property
+    def queued_count(self) -> int:
+        return sum(1 for w in self._waiters if not w.cancelled and not w.granted)
+
+    @property
+    def pending_bytes(self) -> int:
+        return self._pending_bytes
+
+    def _wake_next(self) -> None:
+        now = time.monotonic()
+        # Drop cancelled waiters first.
+        self._waiters = [w for w in self._waiters if not w.cancelled and not w.granted]
+        while self._active_exec < self.max_exec and self._waiters:
+            best_idx = min(
+                range(len(self._waiters)),
+                key=lambda i: self._waiters[i].effective_score(now, self.aging_interval_seconds),
+            )
+            waiter = self._waiters.pop(best_idx)
+            if waiter.future.done():
+                continue
+            waiter.granted = True
+            self._active_exec += 1
+            waiter.future.set_result(None)
+
+    def _release_exec(self, payload_bytes: int) -> None:
+        self._active_exec = max(0, self._active_exec - 1)
+        self._pending_bytes = max(0, self._pending_bytes - payload_bytes)
+        self._wake_next()
+
+    async def run(
+        self,
+        fn: Callable[..., T],
+        *args: Any,
+        priority: PriorityClass = "online",
+        payload_bytes: int = 0,
+    ) -> T:
+        size = max(0, int(payload_bytes))
+        if size > self.max_pending_bytes:
+            raise SchedulerOverloadedError(
+                f"payload_bytes={size} exceeds max_pending_bytes={self.max_pending_bytes}"
+            )
+        if self._pending_bytes + size > self.max_pending_bytes:
+            raise SchedulerOverloadedError("inference pending byte budget exhausted")
+
+        # Fast path: execution slot immediately available and no one waiting.
+        if self._active_exec < self.max_exec and not self._waiters:
+            self._active_exec += 1
+            self._pending_bytes += size
+        else:
+            if self.queued_count >= self.max_queue:
+                raise SchedulerOverloadedError("inference queue capacity exceeded")
+            loop = asyncio.get_running_loop()
+            self._seq += 1
+            waiter = _Waiter(
+                priority=priority,
+                enqueued_at=time.monotonic(),
+                seq=self._seq,
+                payload_bytes=size,
+                future=loop.create_future(),
+            )
+            self._pending_bytes += size
+            self._waiters.append(waiter)
+            try:
+                await waiter.future
+            except asyncio.CancelledError:
+                if waiter.granted:
+                    # Slot was already handed to us right as cancellation arrived.
+                    self._release_exec(size)
+                else:
+                    waiter.cancelled = True
+                    self._pending_bytes = max(0, self._pending_bytes - size)
+                    try:
+                        self._waiters.remove(waiter)
+                    except ValueError:
+                        pass
+                raise
+
+        # Execute in worker thread. Crucially, if THIS coroutine is cancelled
+        # while the thread is still running, we attach a done callback to the
+        # thread task so the execution slot + byte budget are released ONLY AFTER
+        # the underlying thread finishes!
+        thread_task = asyncio.create_task(asyncio.to_thread(fn, *args))
+        released = False
+
+        def _release_once(_done: asyncio.Future[Any] | None = None) -> None:
+            nonlocal released
+            if not released:
+                released = True
+                self._release_exec(size)
+
+        thread_task.add_done_callback(_release_once)
+        try:
+            return await asyncio.shield(thread_task)
+        except asyncio.CancelledError:
+            # Caller is cancelled, but thread_task continues in background and
+            # _release_once will release the slot only when the thread exits.
+            raise

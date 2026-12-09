@@ -17,6 +17,7 @@ from app.agent.graph import AgentRunner
 from app.agent.tools import AgentToolRuntime
 from app.core.embedding import ImageEmbedder, run_embedding
 from app.core.pgvector import PostgresVectorDatabase
+from app.core.scheduler import FairInferenceScheduler, SchedulerOverloadedError
 from app.core.source_fingerprint import PROCESS_SOURCE_FINGERPRINT, PROCESS_STARTED_AT
 from app.core.vectorstore import ImageVectorStore
 from app.rag.embedding import TextEmbedder
@@ -109,6 +110,9 @@ async def lifespan(app: FastAPI):
     logger.setLevel(settings.log_level)
     logger.info("ai-service starting (log_level=%s)", settings.log_level)
     app.state.embedding_semaphore = asyncio.Semaphore(max(1, settings.embedding_concurrency))
+    app.state.inference_scheduler = FairInferenceScheduler(
+        max_exec=max(1, settings.embedding_concurrency),
+    )
     if settings.image_backend != "torch":
         await asyncio.to_thread(embedder.verify_artifacts)
     try:
@@ -394,11 +398,17 @@ async def search_images(
         raise HTTPException(status_code=503, detail="image model failed to load")
     started = time.perf_counter()
     try:
-        semaphore = getattr(app.state, "embedding_semaphore", None)
-        if semaphore is None:
-            semaphore = asyncio.Semaphore(max(1, settings.embedding_concurrency))
-        async with semaphore:
-            vector = await asyncio.to_thread(run_embedding, embedder.encode_text, payload.query)
+        scheduler = getattr(app.state, "inference_scheduler", None)
+        if scheduler is None:
+            scheduler = FairInferenceScheduler(max_exec=max(1, settings.embedding_concurrency))
+            app.state.inference_scheduler = scheduler
+        vector = await scheduler.run(
+            run_embedding,
+            embedder.encode_text,
+            payload.query,
+            priority="online",
+            payload_bytes=len(payload.query.encode("utf-8")),
+        )
         requested = min(payload.limit, settings.search_max_limit)
         candidates = min(
             requested * max(1, settings.search_candidate_multiplier),
@@ -414,6 +424,8 @@ async def search_images(
             (time.perf_counter() - started) * 1000,
         )
         return {"results": results}
+    except SchedulerOverloadedError as exc:
+        raise HTTPException(status_code=429, detail="image search capacity exceeded") from exc
     except HTTPException:
         raise
     except Exception as exc:
@@ -432,13 +444,17 @@ async def search_posts(
         raise HTTPException(status_code=503, detail="text model failed to load")
     started = time.perf_counter()
     try:
-        semaphore = getattr(app.state, "embedding_semaphore", None)
-        if semaphore is None:
-            semaphore = asyncio.Semaphore(max(1, settings.embedding_concurrency))
-        async with semaphore:
-            vector = await asyncio.to_thread(
-                run_embedding, text_embedder.embed_query, payload.query
-            )
+        scheduler = getattr(app.state, "inference_scheduler", None)
+        if scheduler is None:
+            scheduler = FairInferenceScheduler(max_exec=max(1, settings.embedding_concurrency))
+            app.state.inference_scheduler = scheduler
+        vector = await scheduler.run(
+            run_embedding,
+            text_embedder.embed_query,
+            payload.query,
+            priority="online",
+            payload_bytes=len(payload.query.encode("utf-8")),
+        )
         results = await text_vector_store.search(vector, payload.limit)
         logger.info(
             "post semantic search complete query_length=%d requested=%d results=%d duration_ms=%.1f",
@@ -448,6 +464,8 @@ async def search_posts(
             (time.perf_counter() - started) * 1000,
         )
         return {"results": results}
+    except SchedulerOverloadedError as exc:
+        raise HTTPException(status_code=429, detail="post search capacity exceeded") from exc
     except HTTPException:
         raise
     except Exception as exc:

@@ -73,13 +73,27 @@ class ImageVectorStore:
                     await cursor.execute(
                         f"DELETE FROM ai.{self.table} WHERE post_id = %s", (replace_post,)
                     )
-                for point in points:
-                    payload = point["payload"]
+                if points:
+                    image_ids = [int(point["image_id"]) for point in points]
+                    post_ids = [int(point["payload"]["post_id"]) for point in points]
+                    object_keys = [str(point["payload"]["object_key"]) for point in points]
+                    created_ats = [point["payload"]["created_at"] for point in points]
+                    revisions = [
+                        str(point["payload"].get("model_revision", "")) for point in points
+                    ]
+                    embeddings = [Vector(list(point["vector"])) for point in points]
                     await cursor.execute(
                         f"""
                         INSERT INTO ai.{self.table}
                             (image_id, post_id, object_key, created_at, model_revision, embedding)
-                        VALUES (%s, %s, %s, %s, %s, %s)
+                        SELECT * FROM unnest(
+                            %s::bigint[],
+                            %s::bigint[],
+                            %s::text[],
+                            %s::timestamptz[],
+                            %s::text[],
+                            %s::vector[]
+                        )
                         ON CONFLICT (image_id) DO UPDATE SET
                             post_id = EXCLUDED.post_id,
                             object_key = EXCLUDED.object_key,
@@ -87,14 +101,7 @@ class ImageVectorStore:
                             model_revision = EXCLUDED.model_revision,
                             embedding = EXCLUDED.embedding
                         """,
-                        (
-                            int(point["image_id"]),
-                            int(payload["post_id"]),
-                            str(payload["object_key"]),
-                            payload["created_at"],
-                            str(payload.get("model_revision", "")),
-                            Vector(list(point["vector"])),
-                        ),
+                        (image_ids, post_ids, object_keys, created_ats, revisions, embeddings),
                     )
 
     async def delete_post(self, post_id: int) -> None:

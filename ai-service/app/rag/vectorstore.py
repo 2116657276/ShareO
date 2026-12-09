@@ -57,15 +57,49 @@ class TextVectorStore:
                 await cursor.execute(
                     "DELETE FROM ai.post_chunk_embeddings WHERE post_id = %s", (int(post_id),)
                 )
-                for item in points:
-                    payload = item["payload"]
-                    chunk_id = str(payload["chunk_id"])
+                if points:
+                    ids = [point_id(str(item["payload"]["chunk_id"])) for item in points]
+                    post_ids = [int(post_id) for _ in points]
+                    chunk_ids = [str(item["payload"]["chunk_id"]) for item in points]
+                    chunk_texts = [str(item["payload"]["chunk_text"]) for item in points]
+                    model_names = [str(item["payload"].get("model_name", "")) for item in points]
+                    model_revisions = [
+                        str(
+                            item["payload"].get(
+                                "model_revision", item["payload"].get("model_name", "")
+                            )
+                        )
+                        for item in points
+                    ]
+                    content_hashes = [
+                        str(item["payload"].get("source_content_hash", "")) for item in points
+                    ]
+                    chunk_versions = [
+                        str(item["payload"].get("chunk_version", "")) for item in points
+                    ]
+                    chunk_counts = [
+                        int(item["payload"].get("chunk_count", len(points))) for item in points
+                    ]
+                    created_ats = [item["payload"].get("created_at") for item in points]
+                    embeddings = [Vector(list(item["vector"])) for item in points]
                     await cursor.execute(
                         """
                         INSERT INTO ai.post_chunk_embeddings
                             (id, post_id, chunk_id, chunk_text, model_name, model_revision,
                              source_content_hash, chunk_version, chunk_count, created_at, embedding)
-                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                        SELECT * FROM unnest(
+                            %s::uuid[],
+                            %s::bigint[],
+                            %s::text[],
+                            %s::text[],
+                            %s::text[],
+                            %s::text[],
+                            %s::text[],
+                            %s::text[],
+                            %s::integer[],
+                            %s::timestamptz[],
+                            %s::vector[]
+                        )
                         ON CONFLICT (chunk_id) DO UPDATE SET
                             post_id = EXCLUDED.post_id,
                             chunk_text = EXCLUDED.chunk_text,
@@ -78,17 +112,17 @@ class TextVectorStore:
                             embedding = EXCLUDED.embedding
                         """,
                         (
-                            point_id(chunk_id),
-                            int(post_id),
-                            chunk_id,
-                            str(payload["chunk_text"]),
-                            str(payload.get("model_name", "")),
-                            str(payload.get("model_revision", payload.get("model_name", ""))),
-                            str(payload.get("source_content_hash", "")),
-                            str(payload.get("chunk_version", "")),
-                            int(payload.get("chunk_count", len(points))),
-                            payload.get("created_at"),
-                            Vector(list(item["vector"])),
+                            ids,
+                            post_ids,
+                            chunk_ids,
+                            chunk_texts,
+                            model_names,
+                            model_revisions,
+                            content_hashes,
+                            chunk_versions,
+                            chunk_counts,
+                            created_ats,
+                            embeddings,
                         ),
                     )
 
