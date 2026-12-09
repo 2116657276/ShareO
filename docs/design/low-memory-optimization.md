@@ -191,7 +191,7 @@ Stage 4: 实验驱动的激进压缩与按需存储演进（单因子 A/B 放行
     - `scripts/test_api_ai.sh`（通过 `llm-fixture`）：**15 PASS, 0 FAIL**（含内部鉴权、readiness、普通私聊隔离、默认 RAG 无轨迹、显式 Agent 受控工具轨迹与引用）；
     - 容器实测内存（`docker stats --no-stream`，4 核心服务不含 MinIO/`llm-fixture`）：冷启合计 **`105.75 MiB`**（PG `26.14` + Redis `9.88` + Go `8.85` + AI `60.88 MiB`）；完成搜图+文本索引+RAG+Agent 三塔全载后合计 **`546.7 MiB`**（PG `32.94` + Redis `7.22` + Go `15.57` + AI `491.0 MiB`，印证 Stage 4 图像塔空闲卸载与量化压缩的必要性）；
   - Go：`go vet ./...`、`go test -race -count=1 ./...` 与真实 PG17 + Redis 7 下 `go test -race -count=1 -tags=integration ./...` 全部 13 个含测包全绿（含 `TestStage33BotHistoryBeforeLimitAndOutboxOrderingCleanup`）；
-  - Python：`ruff check .`、`uv run --frozen pytest -m "not integration"`（**184 passed, 4 skipped**，含 `OnnxTextModel` CLS+L2 归一化单测、1/2/4 活动会话固定 Provider fixture 吞吐对照、同会话严格串行与停机排空不 ACK）与真实 PG17 + Redis 7 下 `uv run --frozen pytest -m integration`（**8 passed**，含 `UNNEST` 批量 upsert 与双消费者断连重领/同会话乱序恢复）；
+  - Python：`ruff check .`、`uv run --frozen pytest -m "not integration"`（**186 passed, 4 skipped**，含 `OnnxTextModel` CLS+L2 归一化、RGBA 先转 RGB 再缩放、Agent 空候选跳过 `/internal/posts/agent/read`、1/2/4 活动会话固定 Provider fixture 吞吐对照、同会话严格串行与停机排空不 ACK）与真实 PG17 + Redis 7 下 `uv run --frozen pytest -m integration`（**8 passed**，含 `UNNEST` 批量 upsert 与双消费者断连重领/同会话乱序恢复）；
   - `python3 scripts/check_docs.py`：通过。
 - **未测项（如实保留）**：
   - 本机未配置在线 LLM API 凭据（`SHAREO_AI_LLM_API_KEY` 未设置），四套在线评测集（38 搜图 / 32 搜贴 / 30 v2 RAG / 36 v2 Agent）与真实在线 LLM 联调待提供有效凭据后复评；

@@ -170,7 +170,10 @@ def _verification_images() -> list[tuple[str, Image.Image]]:
     gray_arr = np.clip((gray_y * 0.6 + gray_x * 0.4), 0, 255).astype(np.uint8)
 
     rgba_rgb = np.asarray(_gradient_rgb(256, 256, 5))
-    alpha = np.full((256, 256, 1), 200, dtype=np.uint8)
+    # Varying alpha (including fully transparent 0 regions) to catch RGBA premultiplied-resize bugs.
+    alpha = np.linspace(0, 255, 256, dtype=np.uint8)[None, :, None]
+    alpha = np.broadcast_to(alpha, (256, 256, 1)).copy()
+    alpha[:128, :, :] = 0
     rgba_arr = np.concatenate([rgba_rgb, alpha], axis=-1)
 
     return [

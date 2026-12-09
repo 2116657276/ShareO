@@ -135,9 +135,9 @@ class OnnxImageEncoder:
 
     def _preprocess_image(self, image: Image.Image) -> np.ndarray:
         config = self._processor
-        with image.resize((config["width"], config["height"]), config["resample"]) as resized:
-            with resized.convert("RGB") as rgb:
-                pixels = np.asarray(rgb, dtype=np.float32) * config["rescale"]
+        with image.convert("RGB") as rgb:
+            with rgb.resize((config["width"], config["height"]), config["resample"]) as resized:
+                pixels = np.asarray(resized, dtype=np.float32) * config["rescale"]
         pixels = (pixels - np.asarray(config["mean"], dtype=np.float32)) / np.asarray(
             config["std"], dtype=np.float32
         )

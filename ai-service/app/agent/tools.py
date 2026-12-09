@@ -226,10 +226,14 @@ class AgentToolRuntime:
             if post_id not in post_ids:
                 post_ids.append(post_id)
         visibility_started = time.perf_counter()
-        visible = await self._go(
-            "POST", "/internal/posts/agent/read", json={"post_ids": post_ids[:10]}
-        )
-        visibility_ms = (time.perf_counter() - visibility_started) * 1000
+        if post_ids:
+            visible = await self._go(
+                "POST", "/internal/posts/agent/read", json={"post_ids": post_ids[:10]}
+            )
+            visibility_ms = (time.perf_counter() - visibility_started) * 1000
+        else:
+            visible = []
+            visibility_ms = 0.0
         content_by_post = {int(item["post_id"]): str(item.get("content") or "") for item in visible}
         items: list[dict[str, Any]] = []
         citations: list[dict[str, Any]] = []
@@ -339,10 +343,14 @@ class AgentToolRuntime:
             if post_id not in post_ids:
                 post_ids.append(post_id)
         visibility_started = time.perf_counter()
-        visible = await self._go(
-            "POST", "/internal/posts/agent/read", json={"post_ids": post_ids[:10]}
-        )
-        visibility_ms = (time.perf_counter() - visibility_started) * 1000
+        if post_ids:
+            visible = await self._go(
+                "POST", "/internal/posts/agent/read", json={"post_ids": post_ids[:10]}
+            )
+            visibility_ms = (time.perf_counter() - visibility_started) * 1000
+        else:
+            visible = []
+            visibility_ms = 0.0
         content_by_post = {int(item["post_id"]): str(item.get("content") or "") for item in visible}
         items: list[dict[str, Any]] = []
         seen_posts: set[int] = set()

@@ -267,6 +267,33 @@ def test_onnx_image_encoder_dynamic_batch_and_dynamic_seq_len_with_cache(tmp_pat
     assert np.allclose(v1, v2)
 
 
+def test_onnx_image_preprocess_converts_rgba_to_rgb_before_resize(tmp_path):
+    """RGBA images with alpha=0 must convert to RGB before bicubic resize (no alpha premultiply)."""
+    (tmp_path / "manifest.json").write_text(
+        json.dumps({"backend": "vit-int8-onnx", "preprocess_ver": "v2", "files": {}})
+    )
+    encoder = OnnxImageEncoder("vit-int8-onnx", str(tmp_path), query_cache=QueryEmbeddingCache(0))
+    encoder._processor = {
+        "width": 16,
+        "height": 16,
+        "resample": 3,
+        "rescale": 1 / 255.0,
+        "mean": [0.5, 0.5, 0.5],
+        "std": [0.5, 0.5, 0.5],
+    }
+    rgba = np.zeros((32, 32, 4), dtype=np.uint8)
+    rgba[..., 0] = 200
+    rgba[..., 1] = 100
+    rgba[..., 2] = 50
+    rgba[..., 3] = 0  # fully transparent; resize-before-convert would zero RGB via premultiplication
+    img = Image.fromarray(rgba)
+
+    actual = encoder._preprocess_image(img)
+    expected_rgb = np.asarray(img.convert("RGB").resize((16, 16), 3), dtype=np.float32) / 255.0
+    expected = ((expected_rgb - 0.5) / 0.5).transpose(2, 0, 1)
+    assert np.allclose(actual, expected, atol=1e-6)
+
+
 def test_preferred_medium_url_and_jpeg_draft_decode():
     assert (
         preferred_medium_image_url("/api/v1/images/posts/original/2026/12/09/abc.png")
