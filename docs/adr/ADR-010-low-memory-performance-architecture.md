@@ -1,7 +1,7 @@
 # ADR-010：低内存部署的激进资源压榨与高性能演进路线（方案 A+）
 
 - 日期：2026-12-08（2026-12-09 更新进度）
-- 状态：已接受（Stage 0 静态基线、Stage 1、Stage 2 及 Stage 3 全部代码、迁移 `007`–`010`、镜像瘦身、真实文本权重对齐、动态轴 `vit-int8-onnx` 导出实测与低内存栈 `test_api.sh` / `llm-fixture` `test_api_ai.sh` E2E 回归均已完成；Stage 4 与在线 LLM 四套评测复评待实施）
+- 状态：已接受（Stage 0 静态基线、Stage 1–3 与 Stage 4A/4B/4C 全部代码、迁移 `007`–`011`、镜像瘦身、文本量化与 `halfvec` 表达索引 A/B 实测、图像塔 `120s` 空闲卸载默认启用及低内存全栈 `test_api.sh` 48/48 + `llm-fixture` `test_api_ai.sh` 15/15 终验均已完成；在线 LLM 四套评测、k6 压测与 `rn50` checkpoint 重导出待外部条件具备后补齐）
 
 ## 背景
 

@@ -59,7 +59,7 @@ users ──< posts ──< post_images
 
 ## pgvector 派生数据
 
-AI 账号只访问 `ai` schema。原版与低内存搜图后端各自独立建表并建立 `vector_cosine_ops` HNSW 索引；图片帖子正文为空时不生成文本向量。
+AI 账号只访问 `ai` schema。原版与低内存搜图后端各自独立建表，基础 `embedding` 列保留原精度 `vector(D)`，索引通过 `011_stage4c_halfvec_hnsw_indexes.sql` 统一采用 `(embedding::halfvec(D)) halfvec_cosine_ops` 表达 HNSW 索引配合查询时原精度 `vector(D)` 二阶段精确重排；图片帖子正文为空时不生成文本向量。
 
 ### `ai.image_embeddings`（及低内存后端表 `ai.image_embeddings_rn50`、`ai.image_embeddings_vit_int8`）
 
@@ -71,7 +71,7 @@ AI 账号只访问 `ai` schema。原版与低内存搜图后端各自独立建�
 
 - 文本块 ID、帖子 ID、文本、模型名、`embedding vector(512)`，以及指纹元数据 `source_content_hash`、`chunk_version`、`model_revision`、`chunk_count`（由 `007_text_chunk_fingerprints.sql` 增量追加）。
 - 文本块 ID 使用 `post_id:chunk_no` 的 UUIDv5，支持帖子级事务替换和删除。
-- `post_id` 建普通索引，余弦排序使用 `<=>` 与 HNSW `vector_cosine_ops`。
+- `post_id` 建普通索引，余弦检索先经 `(embedding::halfvec(512))` HNSW `halfvec_cosine_ops` 召回候选集，再按原精度 `embedding <=> query` 精确重排。
 
 应用启动时校验向量列维度与类型兼容，不自动覆盖不兼容 schema。全部向量表都能由 approved 帖子通过回填与游标分页对账重建。
 

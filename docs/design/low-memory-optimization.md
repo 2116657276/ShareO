@@ -1,7 +1,7 @@
 # ShareO 低内存与性能深度优化设计（方案 A+）
 
 > 关联决策：[ADR-010](../adr/ADR-010-low-memory-performance-architecture.md) · 基线分支：`deploy/vps-low-memory`（`991f1ae`）· 更新日期：2026-12-09
-> 当前进度：**Stage 0 静态磁盘基线已完成**（运行态压测待装 `k6` 补采）；**Stage 1、Stage 2（含审计修复、`FROM scratch` 24 MB 实测与热点 SQL `EXPLAIN`）与 Stage 3（3.1–3.3：AI 镜像 `1.33 GB → 334 MB`、真实 `bge-small-zh-v1.5` 对齐 `min_cos=1.00000000`、动态轴 `vit-int8-onnx` 导出与 4–10 字短查询 `3.88×–5.37×` 提速、低内存栈 `test_api.sh` `48/48` + `llm-fixture` `test_api_ai.sh` `15/15` 全通、迁移 `010` 与 PG17+Redis7 集成测试全绿）均已完成**；下一步待接入在线 LLM 凭据补跑四套在线评测集并推进 **Stage 4** 单因子试验。
+> 当前进度：**Stage 0 静态磁盘基线已完成**（运行态 k6 压测待装 `k6` 补采）；**Stage 1、Stage 2、Stage 3 与 Stage 4（4A 图像塔 `120s` 空闲卸载默认启用、4B `bge-small-zh-v1.5` 动态 INT8 离线量化与同容器 A/B 实测、4C `pgvector` `halfvec` 表达 HNSW 索引迁移 `011` 与原精度二阶段重排）及全栈最终验收（Go 13 包 `-race` + PG17/Redis7 集成全绿、Python 196 单测 + 9 集成全绿、低内存栈 `test_api.sh` 48/48 + `test_api_ai.sh` 15/15 全通、四核心服务镜像 `883 MB` / 卸载稳态 `377.74 MiB`）均已完成**；仅余外部条件项（在线 LLM 凭据四套评测、`k6`/`sqlc`、`clip_cn_rn50.pt`）待后续按需补齐。
 > 本文同时作为实施蓝图与阶段进度台账；所有性能、内存与磁盘收益均以同硬件同配额实测对照为准。
 
 ## 一、目标与不可逾越的边界
@@ -35,7 +35,7 @@
 | **Stage 1** | 正确性修复、低风险速赢与资源止血 | **已完成（含 PG17/Redis 7 集成测试）** | 迁移 `007`/`008`、切块/指纹对账、单 `GET`、图片中间件修复、持久清理队列、安全 `XTRIM MINID`、日志/PG/Redis 封顶已落地；`go test -race -tags=integration ./...` 与 `pytest` 全绿 |
 | **Stage 2** | Go / PostgreSQL 5×+ 吞吐重构与极简容器化 | **已完成（含审计修复、容器与 `EXPLAIN` 验收）** | 迁移 `009`、物化未读 + 统一锁序、四层代数防脏写 L1 缓存、并发上传孤儿清理、`FROM scratch` 实测 `24 MB`（空闲 `10.54 MiB`）、4 条热点 SQL 全部命中预期索引、`test_api.sh` Go 接口全过；`k6`/`sqlc` 未装暂记未测项 |
 | **Stage 3** | AI 运行态激进瘦身、推理加速与 Bot 有界并发 | **已完成（含动态轴实测与低内存栈 E2E；在线 LLM 四套评测待凭据）** | 镜像 `1.33 GB → 334 MB`（-74.9%，冷启 `60.88 MiB`）；真实 `bge-small-zh-v1.5` 对齐 `min_cos=1.00000000`；动态轴 `vit-int8-onnx` 导出通过（`min_image_cos=0.981821`、`min_text_cos=0.983855`），短中文查询相对定长 52 提速 **3.88×–9.71×**（2/4/10 字分别 `9.71×`/`5.37×`/`3.88×`）；低内存栈 + `llm-fixture` 实跑 `test_api.sh` **48/48**、`test_api_ai.sh` **15/15**（4 服务冷启 `105.75 MiB`、三塔全载后 `546.7 MiB`）；`rn50-onnx` 动态轴重导出与在线 LLM 四套评测集待补 checkpoint/凭据 |
-| **Stage 4** | 实验驱动的激进压缩与按需存储演进 | **待实施** | 双模型量化、图像塔空闲卸载、`halfvec`、按实测触发 R2 批量预留 / `pg_trgm` / 去重 / `LocalFS` |
+| **Stage 4** | 实验驱动的激进压缩与按需存储演进 | **已完成 4A/4B/4C 与全栈终验** | 4A 图像塔 `120s` 空闲卸载默认启用（净省 `~182 MiB` RSS，四服务稳态 `377.74 MiB`）；4B `bge-small-zh-v1.5` 动态 INT8 脚本与 A/B 实测完成（体积 `-74.8%`、延迟 `2.6×–3.1×`、默认维持 FP32 待在线评测）；4C 迁移 `011` `halfvec` 表达 HNSW 索引（`-49.9%～-66.6%` 体积）+ 原精度重排落地；暂不实施项（`rn50` 量化、R2 批量预扣、`pg_trgm`、去重、`LocalFS`）已入账 |
 
 ```text
 Stage 0: 洁净基线快照与剖析门禁          [静态体积 ✓ | 运行态剖析 待补采]
@@ -50,7 +50,7 @@ Stage 2: Go / PostgreSQL 5×+ 吞吐重构与极简容器化  [代码/单测/容
 Stage 3: AI 运行态激进瘦身、推理加速与 Bot 有界并发  [镜像/对齐/动态轴/低内存栈 E2E ✓ | 在线 LLM 四套评测 待凭据]
    │
    ▼
-Stage 4: 实验驱动的激进压缩与按需存储演进（单因子 A/B 放行）  ◀── 下一步目标
+Stage 4: 实验驱动的激进压缩与按需存储演进（4A/4B/4C） [4A 120s / 4B INT8 实验 / 4C halfvec 迁移 011 / 全栈终验 ✓]
 ```
 
 ---
@@ -229,11 +229,25 @@ Stage 4: 实验驱动的激进压缩与按需存储演进（单因子 A/B 放行
      - 新增增量迁移 [011_stage4c_halfvec_hnsw_indexes.sql](../../migrations/postgres/011_stage4c_halfvec_hnsw_indexes.sql) 并纳入 [bootstrap_postgres.sh](../../scripts/bootstrap_postgres.sh)，将 4 张向量表 HNSW 索引替换为 `(embedding::halfvec(D)) halfvec_cosine_ops`（回滚仅需重建原 `vector_cosine_ops` 索引并删 `*_halfvec`）；
      - 更新 [core/vectorstore.py](../../ai-service/app/core/vectorstore.py) 与 [rag/vectorstore.py](../../ai-service/app/rag/vectorstore.py) 采用两阶段查询（第一阶段经 `halfvec(D)` HNSW 召回 `max(limit*3, 40)` 候选，第二阶段用基础 `vector(D)` 列精确重排），同时在 `model_revision is None` 时省略 `WHERE` 子句、非空时使用纯等值 `WHERE model_revision = %s`。
    - **基础列迁移备审结论**：当前 3,000 行下堆表 `vector(512)` 约 `8.60 MB`、`vector(1024)` 约 `16.86 MB`；已通过表达索引节省 50%–67% HNSW 内存/磁盘且保留原精度重排；仅当未来单表向量规模显著增长（如 `>100k` 行）且四套在线评测确认纯 `halfvec` 无召回退化时，再评估将基础 `embedding` 列迁为 `halfvec(D)`。
-4. **实测触发的专项优化**：
+4. **实测触发的专项优化（本轮暂不实施，留作按需触发项）**：
    - **R2 配额批量租约预扣**：若压测证实 R2 配额单行更新成为热点，改为内存原子预扣小批次配额（崩溃最多少用极小余额，绝不超额）；
    - **中文关键词 `pg_trgm` 部分 GIN 索引**：仅在目标数据规模与典型中文查询 `EXPLAIN` 证实净收益时启用；
    - **跨帖对象去重（引用计数）**：如需压榨对象存储，引入独立引用计数表 `content_blobs(sha256, object_key, ref_count)` 解耦物理删除，禁止直接复用 `upload_artifacts.object_key`；
    - **单机非 R2 `LocalFS` 驱动**：如存在不使用 R2 的单机低配部署需求，新增本地文件系统驱动（`sendfile(2)` 零拷贝直出）替代 MinIO 容器。
+
+#### Stage 4 全栈最终验收汇总（2026-12-09）
+- **代码级全量测试（全绿）**：
+  - Go：`go vet ./...`、`go test -race -count=1 ./...`、以及真实 `pgvector/pgvector:pg17`（连续两次 `scripts/bootstrap_postgres.sh` 验 `001`–`011` 全迁移幂等）+ `redis:7-alpine` 下 `go test -race -count=1 -tags=integration ./...` 全部 13 个含测包通过；
+  - Python：`cd ai-service && uv run --frozen ruff check .` 通过，`uv run --frozen pytest -m "not integration"` **196 passed, 4 skipped**，真实 PG17 + Redis 7 下 `uv run --frozen pytest -m integration` **9 passed**（含 Stage 4C `halfvec` 索引存在性与精确重排集成测试）。
+- **低内存容器栈端到端终验（`compose.orbstack.yaml` + `compose.low-memory.yaml` + `--profile fixture`，`vit-int8-dynamic` + `bge-small-zh-v1.5`，确认 `SHAREO_AI_IMAGE_TOWER_IDLE_UNLOAD_SECONDS=120` 生效）**：
+  - `scripts/test_api.sh`：**48 PASS, 0 FAIL**；
+  - `scripts/test_api_ai.sh`：**15 PASS, 0 FAIL**；
+  - **四核心镜像总体积（不含 MinIO）**：AI `334 MB` + Go `24 MB` + PG17 `485 MB` + Redis 7 `39.9 MB` = **`883 MB`**（相对基线 `1.90 GB` 下降 **53.5%**，其中 AI `-74.9%`、Go `-43.3%`）；
+  - **四核心服务实测内存（`docker stats --no-stream`，不含 MinIO/`llm-fixture`）**：
+    - 冷启动：**`107.50 MiB`**（PG `22.46` + Redis `8.03` + Go `16.52` + AI `60.49 MiB`，AI `VmRSS=88.37 MiB` / `VmHWM=88.37 MiB`）；
+    - 三塔全载（跑完 `test_api.sh` + `test_api_ai.sh`）：**`527.72 MiB`**（PG `33.29` + Redis `7.96` + Go `9.77` + AI `476.7 MiB`，AI `VmRSS=512.97 MiB` / `VmHWM=538.66 MiB`）；
+    - 默认 `120s` 视觉塔空闲卸载稳态（`idle_s=124.0`，`malloc_trim=True`，`/readyz/image-search` 保持 `ready`）：**`377.74 MiB`**（PG `33.88` + Redis `6.31` + Go `11.45` + AI `326.1 MiB`，AI `VmRSS=330.84 MiB` 净降 `182.13 MiB / -35.5%`，`VmHWM=538.66 MiB`），达标方案 A+ `~280–420 MB` 稳态目标。
+- **外部条件未测项（如实保留）**：在线 LLM 四套评测集（本机未配置 `SHAREO_AI_LLM_API_KEY`）、`k6` 20 VU 吞吐压测与 `sqlc generate` 零 diff 核验（本机未装 `k6`/`sqlc`）、`rn50` 动态轴导出与视觉塔量化（缺 pinned `clip_cn_rn50.pt` 与 `cn_clip`）。
 
 ---
 
