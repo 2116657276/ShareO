@@ -187,10 +187,15 @@ class OnnxTextModel:
         feed = {name: all_inputs[name] for name in self._input_names if name in all_inputs}
         output = np.asarray(self._session.run(None, feed)[0], dtype=np.float32)
         if output.ndim == 3:
-            return output[:, 0]
-        if output.ndim == 2:
-            return output
-        raise ValueError(f"Unsupported text embedding output shape: {output.shape}")
+            pooled = output[:, 0]
+        elif output.ndim == 2:
+            pooled = output
+        else:
+            raise ValueError(f"Unsupported text embedding output shape: {output.shape}")
+        norms = np.linalg.norm(pooled, axis=1, keepdims=True)
+        if not np.all(np.isfinite(norms)) or np.any(norms <= 1e-12):
+            raise ValueError("embedding vector has zero norm")
+        return pooled / norms
 
     def embed(self, texts: Iterable[str], batch_size: int = 8) -> Iterator[np.ndarray]:
         batch: list[str] = []

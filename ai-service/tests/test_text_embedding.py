@@ -91,3 +91,50 @@ def test_onnx_text_bundle_resolution_and_manifest_verification(tmp_path):
     )
     with pytest.raises(ValueError, match="invalid text artifact filename"):
         _verify_text_manifest(bundle)
+
+
+def test_onnx_text_model_encode_batch_cls_pools_and_l2_normalizes():
+    import pytest
+
+    from app.rag.embedding import OnnxTextModel
+
+    class FakeEncoding:
+        def __init__(self, ids):
+            self.ids = ids
+            self.attention_mask = [1] * len(ids)
+            self.type_ids = [0] * len(ids)
+
+    class FakeTokenizer:
+        def encode_batch(self, texts):
+            return [FakeEncoding([101, 200 + i, 102]) for i, _ in enumerate(texts)]
+
+    class FakeSession:
+        def __init__(self, out):
+            self._out = out
+
+        def run(self, _output_names, _feed):
+            return [self._out]
+
+    model = OnnxTextModel.__new__(OnnxTextModel)
+    model._tokenizer = FakeTokenizer()
+    model._input_names = ("input_ids", "attention_mask", "token_type_ids")
+    # 3D output (batch=2, seq=3, dim=4); CLS token is index 0.
+    raw = np.array(
+        [
+            [[3.0, 4.0, 0.0, 0.0], [9.0, 9.0, 9.0, 9.0], [1.0, 1.0, 1.0, 1.0]],
+            [[0.0, 0.0, 6.0, 8.0], [2.0, 2.0, 2.0, 2.0], [3.0, 3.0, 3.0, 3.0]],
+        ],
+        dtype=np.float32,
+    )
+    model._session = FakeSession(raw)
+
+    vecs = list(model.passage_embed(["a", "b"], batch_size=2))
+    assert len(vecs) == 2
+    assert np.allclose(vecs[0], np.array([0.6, 0.8, 0.0, 0.0], dtype=np.float32), atol=1e-6)
+    assert np.allclose(vecs[1], np.array([0.0, 0.0, 0.6, 0.8], dtype=np.float32), atol=1e-6)
+    assert all(abs(float(np.linalg.norm(v)) - 1.0) < 1e-6 for v in vecs)
+
+    # Zero-norm CLS vector must raise ValueError.
+    model._session = FakeSession(np.zeros((1, 3, 4), dtype=np.float32))
+    with pytest.raises(ValueError, match="zero norm"):
+        list(model.query_embed("zero"))
