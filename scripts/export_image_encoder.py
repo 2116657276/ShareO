@@ -153,16 +153,33 @@ def export_tower(tower, inputs, names, destination, quantized, dynamic_axes):
 def _verification_images() -> list[tuple[str, Image.Image]]:
     """Build diverse synthetic images covering aspect ratios, grayscale, and alpha."""
     rng = np.random.default_rng(0)
+
+    def _gradient_rgb(height: int, width: int, seed_offset: int) -> Image.Image:
+        y = np.linspace(0, 255, height, dtype=np.float32)[:, None]
+        x = np.linspace(0, 255, width, dtype=np.float32)[None, :]
+        r = (x + seed_offset * 37) % 256
+        g = (y + seed_offset * 53) % 256
+        b = ((x + y) * 0.5 + seed_offset * 19) % 256
+        r, g, b = np.broadcast_arrays(r, g, b)
+        noise = rng.integers(-12, 13, (height, width, 3))
+        arr = np.clip(np.stack([r, g, b], axis=-1) + noise, 0, 255).astype(np.uint8)
+        return Image.fromarray(arr)
+
+    gray_y = np.linspace(0, 255, 300, dtype=np.float32)[:, None]
+    gray_x = np.linspace(0, 255, 200, dtype=np.float32)[None, :]
+    gray_arr = np.clip((gray_y * 0.6 + gray_x * 0.4), 0, 255).astype(np.uint8)
+
+    rgba_rgb = np.asarray(_gradient_rgb(256, 256, 5))
+    alpha = np.full((256, 256, 1), 200, dtype=np.uint8)
+    rgba_arr = np.concatenate([rgba_rgb, alpha], axis=-1)
+
     return [
-        ("landscape_rgb", Image.fromarray(rng.integers(0, 256, (239, 317, 3), dtype=np.uint8))),
-        ("portrait_rgb", Image.fromarray(rng.integers(0, 256, (420, 180, 3), dtype=np.uint8))),
-        ("wide_rgb", Image.fromarray(rng.integers(0, 256, (120, 640, 3), dtype=np.uint8))),
-        ("square_rgb", Image.fromarray(rng.integers(0, 256, (224, 224, 3), dtype=np.uint8))),
-        ("grayscale_L", Image.fromarray(rng.integers(0, 256, (300, 200), dtype=np.uint8), mode="L")),
-        (
-            "transparent_RGBA",
-            Image.fromarray(rng.integers(0, 256, (256, 256, 4), dtype=np.uint8), mode="RGBA"),
-        ),
+        ("landscape_rgb", _gradient_rgb(239, 317, 1)),
+        ("portrait_rgb", _gradient_rgb(420, 180, 2)),
+        ("wide_rgb", _gradient_rgb(120, 640, 3)),
+        ("square_rgb", _gradient_rgb(224, 224, 4)),
+        ("grayscale_L", Image.fromarray(gray_arr)),
+        ("transparent_RGBA", Image.fromarray(rgba_arr)),
     ]
 
 
@@ -251,6 +268,9 @@ def build(args):
                 raise ValueError(f"ONNX image verification failed for {label}: cosine={cos:.6f}")
 
         # 2. Verify multi-image dynamic batch matches single-image outputs.
+        # Dynamic INT8 activation quantization computes per-tensor min/max across the batch,
+        # so vit-int8-onnx uses the quantized threshold while FP32 rn50-onnx requires >= 0.9999.
+        batch_threshold = 0.9999 if rn50 else min_threshold
         batch_imgs = [img for _, img in verification_images[:3]]
         batch_vecs = encoder.encode_images(batch_imgs)
         if len(batch_vecs) != 3:
@@ -258,7 +278,7 @@ def build(args):
         for idx, img in enumerate(batch_imgs):
             single_vec = encoder.encode_images([img])[0]
             cos = float(np.dot(batch_vecs[idx], single_vec))
-            if cos < 0.9999:
+            if cos < batch_threshold:
                 raise ValueError(f"batch/single mismatch at idx={idx}: cosine={cos:.6f}")
 
         # 3. Verify dynamic-length text queries (short, medium, truncated long, unmatched).

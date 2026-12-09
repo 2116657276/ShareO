@@ -18,7 +18,7 @@ dependencies = [
 
 [dependency-groups]
 dev = ["ruff>=0.9", "pytest>=8.3", "pytest-asyncio>=0.25", "httpx>=0.28"]
-export = ["torch>=2.2", "transformers>=4.48"]
+export = ["torch>=2.2", "transformers>=4.48", "onnx>=1.16"]
 
 [tool.uv.sources]
 torch = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux'" }]

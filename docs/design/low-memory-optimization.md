@@ -1,7 +1,7 @@
 # ShareO 低内存与性能深度优化设计（方案 A+）
 
 > 关联决策：[ADR-010](../adr/ADR-010-low-memory-performance-architecture.md) · 基线分支：`deploy/vps-low-memory`（`991f1ae`）· 更新日期：2026-12-09
-> 当前进度：**Stage 0 静态磁盘基线已完成**（运行态压测待装 `k6` 补采）；**Stage 1、Stage 2（含审计修复、`FROM scratch` 24 MB 实测与热点 SQL `EXPLAIN`）与 Stage 3（3.1–3.3：AI 镜像 1.33 GB → 334 MB、真实 `bge-small-zh-v1.5` 权重对齐 `min_cos=1.00000000`、动态轴 ONNX/公平调度/UNNEST 流水线、迁移 `010` 与 Bot 跨会话有界并发）代码、单测及真实 PG17 + Redis 7 集成测试均已通过**；下一步进入在线四套评测集复评与 **Stage 4** 单因子试验。
+> 当前进度：**Stage 0 静态磁盘基线已完成**（运行态压测待装 `k6` 补采）；**Stage 1、Stage 2（含审计修复、`FROM scratch` 24 MB 实测与热点 SQL `EXPLAIN`）与 Stage 3（3.1–3.3：AI 镜像 `1.33 GB → 334 MB`、真实 `bge-small-zh-v1.5` 对齐 `min_cos=1.00000000`、动态轴 `vit-int8-onnx` 导出与 4–10 字短查询 `3.88×–5.37×` 提速、低内存栈 `test_api.sh` `48/48` + `llm-fixture` `test_api_ai.sh` `15/15` 全通、迁移 `010` 与 PG17+Redis7 集成测试全绿）均已完成**；下一步待接入在线 LLM 凭据补跑四套在线评测集并推进 **Stage 4** 单因子试验。
 > 本文同时作为实施蓝图与阶段进度台账；所有性能、内存与磁盘收益均以同硬件同配额实测对照为准。
 
 ## 一、目标与不可逾越的边界
@@ -34,7 +34,7 @@
 | **Stage 0** | 洁净基线快照与剖析门禁 | **部分完成**（静态体积已采集） | 镜像总计 `1.90 GB`、RN50 模型 `294 MB`、卷体积已入账；**运行态内存曲线、20 VU k6、Go `pprof`、PG `EXPLAIN` 待启栈补采** |
 | **Stage 1** | 正确性修复、低风险速赢与资源止血 | **已完成（含 PG17/Redis 7 集成测试）** | 迁移 `007`/`008`、切块/指纹对账、单 `GET`、图片中间件修复、持久清理队列、安全 `XTRIM MINID`、日志/PG/Redis 封顶已落地；`go test -race -tags=integration ./...` 与 `pytest` 全绿 |
 | **Stage 2** | Go / PostgreSQL 5×+ 吞吐重构与极简容器化 | **已完成（含审计修复、容器与 `EXPLAIN` 验收）** | 迁移 `009`、物化未读 + 统一锁序、四层代数防脏写 L1 缓存、并发上传孤儿清理、`FROM scratch` 实测 `24 MB`（空闲 `10.54 MiB`）、4 条热点 SQL 全部命中预期索引、`test_api.sh` Go 接口全过；`k6`/`sqlc` 未装暂记未测项 |
-| **Stage 3** | AI 运行态激进瘦身、推理加速与 Bot 有界并发 | **已完成代码、镜像达标、真实文本权重对齐、迁移 `010` 与 PG17/Redis7 集成验收** | 去 `torch`/`langgraph`/`fastembed` 并复用 `python:3.12-slim-bookworm` + 清理 `.venv`（含离线无用 `hf_xet`），镜像 `1.33 GB → 334 MB`（-74.9%，`app.main` 冷启 `63–66 MiB`）；真实 `bge-small-zh-v1.5` 权重对照旧 `fastembed` 14 用例（含空串/特殊 token/>512 截断）直出 `OnnxTextModel` `min_cos=1.00000000`、`max_abs_err<=1.08e-7`，同 `batch_size=8` 稳态 RSS `265.11 → 247.34 / 238.44 MiB`（`batch_size=12`：`397.97 → 379.32 / 332.69 MiB`）；动态轴 ONNX + Query LRU + 公平调度 + `UNNEST` 流水线、迁移 `010` + `GetRecentMessagesBefore` + Bot 先占槽后拉取并发；在线四套评测集待接完整模型与 LLM 凭据复评 |
+| **Stage 3** | AI 运行态激进瘦身、推理加速与 Bot 有界并发 | **已完成（含动态轴实测与低内存栈 E2E；在线 LLM 四套评测待凭据）** | 镜像 `1.33 GB → 334 MB`（-74.9%，冷启 `60.88 MiB`）；真实 `bge-small-zh-v1.5` 对齐 `min_cos=1.00000000`；动态轴 `vit-int8-onnx` 导出通过（`min_image_cos=0.981821`、`min_text_cos=0.983855`），短中文查询相对定长 52 提速 **3.88×–9.71×**（2/4/10 字分别 `9.71×`/`5.37×`/`3.88×`）；低内存栈 + `llm-fixture` 实跑 `test_api.sh` **48/48**、`test_api_ai.sh` **15/15**（4 服务冷启 `105.75 MiB`、三塔全载后 `546.7 MiB`）；`rn50-onnx` 动态轴重导出与在线 LLM 四套评测集待补 checkpoint/凭据 |
 | **Stage 4** | 实验驱动的激进压缩与按需存储演进 | **待实施** | 双模型量化、图像塔空闲卸载、`halfvec`、按实测触发 R2 批量预留 / `pg_trgm` / 去重 / `LocalFS` |
 
 ```text
@@ -44,13 +44,13 @@ Stage 0: 洁净基线快照与剖析门禁          [静态体积 ✓ | 运行�
 Stage 1: 正确性修复、低风险速赢与资源止血  [代码/单测/PG17+Redis7 集成 ✓]
    │
    ▼
-Stage 2: Go / PostgreSQL 5×+ 吞吐重构与极简容器化  [代码/单测/PG17+Redis7 集成 ✓ | 启栈压测 待跑]
+Stage 2: Go / PostgreSQL 5×+ 吞吐重构与极简容器化  [代码/单测/容器/EXPLAIN ✓ | k6 压测 待补]
    │
    ▼
-Stage 3: AI 运行态激进瘦身、推理加速与 Bot 有界并发  ◀── 下一步目标
+Stage 3: AI 运行态激进瘦身、推理加速与 Bot 有界并发  [镜像/对齐/动态轴/低内存栈 E2E ✓ | 在线 LLM 四套评测 待凭据]
    │
    ▼
-Stage 4: 实验驱动的激进压缩与按需存储演进（单因子 A/B 放行）
+Stage 4: 实验驱动的激进压缩与按需存储演进（单因子 A/B 放行）  ◀── 下一步目标
 ```
 
 ---
@@ -182,11 +182,20 @@ Stage 4: 实验驱动的激进压缩与按需存储演进（单因子 A/B 放行
     - 同 `batch_size` 进程 RSS（`/proc/self/status` `VmRSS` / `VmHWM`，12 条样本同批口径对照）：
       - `batch_size=8`（项目默认）：旧 `fastembed` 冷启 `10.65 MiB` → 加载后 `193.52 MiB`（`581.3 ms`）→ 稳态 `265.11 MiB`（HWM `265.11 MiB`）；新 `OnnxTextModel` 默认模式冷启 `13.17 MiB` → 加载后 `180.75 MiB`（`445.4 ms`）→ 稳态 **`247.34 MiB`**（HWM `247.34 MiB`，**-6.7%**）；`SHAREO_AI_LOW_MEMORY=true` 加载后 `196.21 MiB` → 稳态 **`238.44 MiB`**（**-10.1%**，峰值 HWM `288.10 MiB`）；
       - `batch_size=12`（全量同批 512-token padding 压力口径）：旧 `fastembed` 稳态 `397.97 MiB`（HWM `397.97 MiB`）；新 `OnnxTextModel` 默认模式稳态 **`379.32 MiB`**（HWM `379.32 MiB`，**-4.7%**）；`SHAREO_AI_LOW_MEMORY=true` 稳态 **`332.69 MiB`**（**-16.4%**，禁用 CPU arena 导致瞬时峰值 HWM 升至 `499.85 MiB`）；
+  - 动态轴 ONNX 导出与短中文查询提速实测（使用本机 `shareo-orbstack-ai-model-cache` 中的 `OFA-Sys/chinese-clip-vit-base-patch16` 快照 `36e679e65c2a2fead755ae21162091293ad37834` 与 `export` 依赖组补齐 `onnx>=1.16` 后，运行 `scripts/export_image_encoder.py vit-int8-onnx .local/shareo/image-artifacts/vit-int8-dynamic`）：
+    - 导出与校验通过（`232 MB`，`image.onnx` 85 MB + `text.onnx` 146 MB + `tokenizer.json` 429 KB，`dynamic_axes=True`，`preprocess_ver="v2"`）：`min_image_cos = 0.981821`、`min_text_cos = 0.983855`；预处理与 `ChineseCLIPProcessor` 最大绝对误差 `4.77e-07`；
+    - 文本动态长度 vs 定长 52 padding 精度一致：PyTorch FP32 参照在 6 条中/长查询（4–52 token）上 `pt_dyn_vs_pad = 1.000000`；动态轴 INT8 ONNX 对照 PyTorch FP32 余弦 `0.983855–0.990641`（对照旧定长 52 bundle `0.988152–0.995274`）；
+    - 短中文查询延迟加速比（`vit-int8-onnx`，单线程、禁用 Query 缓存、预热后 50 次均值）：2 字（4 tok）`31.78 ms → 3.27 ms`（**9.71×**）、4 字（6 tok）`31.78 ms → 5.92 ms`（**5.37×**）、10 字（12 tok）`32.51 ms → 8.37 ms`（**3.88×**）、20 字（22 tok）`32.05 ms → 15.41 ms`（**2.08×**）、超长（52 tok）`32.09 ms → 42.21 ms`（**0.76×**），4–10 字短查询达成 `3×–5×` 无损提速目标；
+  - 低内存栈端到端回归（`compose.orbstack.yaml` + `compose.low-memory.yaml` + `--profile fixture`，挂载 `vit-int8-dynamic` 与 `bge-small-zh-v1.5`）：
+    - `scripts/test_api.sh`：**48 PASS, 0 FAIL**（含动态轴 ONNX 语义搜图 API）；
+    - `scripts/test_api_ai.sh`（通过 `llm-fixture`）：**15 PASS, 0 FAIL**（含内部鉴权、readiness、普通私聊隔离、默认 RAG 无轨迹、显式 Agent 受控工具轨迹与引用）；
+    - 容器实测内存（`docker stats --no-stream`，4 核心服务不含 MinIO/`llm-fixture`）：冷启合计 **`105.75 MiB`**（PG `26.14` + Redis `9.88` + Go `8.85` + AI `60.88 MiB`）；完成搜图+文本索引+RAG+Agent 三塔全载后合计 **`546.7 MiB`**（PG `32.94` + Redis `7.22` + Go `15.57` + AI `491.0 MiB`，印证 Stage 4 图像塔空闲卸载与量化压缩的必要性）；
   - Go：`go vet ./...`、`go test -race -count=1 ./...` 与真实 PG17 + Redis 7 下 `go test -race -count=1 -tags=integration ./...` 全部 13 个含测包全绿（含 `TestStage33BotHistoryBeforeLimitAndOutboxOrderingCleanup`）；
   - Python：`ruff check .`、`uv run --frozen pytest -m "not integration"`（**184 passed, 4 skipped**，含 `OnnxTextModel` CLS+L2 归一化单测、1/2/4 活动会话固定 Provider fixture 吞吐对照、同会话严格串行与停机排空不 ACK）与真实 PG17 + Redis 7 下 `uv run --frozen pytest -m integration`（**8 passed**，含 `UNNEST` 批量 upsert 与双消费者断连重领/同会话乱序恢复）；
   - `python3 scripts/check_docs.py`：通过。
-- **待补在线验收（需真实模型资产与 LLM 凭据）**：
-  - 使用已导出动态轴 ONNX 模型包与 LLM API 凭据运行四套评测集（38 搜图 / 32 搜贴 / 30 v2 RAG / 36 v2 Agent）与 `scripts/test_api_ai.sh` 端到端复评。
+- **未测项（如实保留）**：
+  - 本机未配置在线 LLM API 凭据（`SHAREO_AI_LLM_API_KEY` 未设置），四套在线评测集（38 搜图 / 32 搜贴 / 30 v2 RAG / 36 v2 Agent）与真实在线 LLM 联调待提供有效凭据后复评；
+  - 本机无 pinned `clip_cn_rn50.pt` 原始权重与 `cn_clip` 包，`rn50-onnx` 动态轴重导出待获取原始 checkpoint 后补跑（当前动态轴导出已于 `vit-int8-onnx` 完整实测）。
 
 ---
 
