@@ -10,6 +10,7 @@ import (
 	"image/png"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -97,6 +98,26 @@ func TestDecodeImage_PNG(t *testing.T) {
 	}
 	if decoded == nil {
 		t.Fatal("decoded is nil")
+	}
+}
+
+func TestDecodeImage_OpaqueExtendedWebP(t *testing.T) {
+	data, err := os.ReadFile("testdata/opaque-profile.webp")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Canvas may attach an ICC profile even when an image has no alpha channel.
+	config, err := decodeImageConfig(bytes.NewReader(data), "image/webp")
+	if err != nil {
+		t.Fatalf("decode WebP config: %v", err)
+	}
+	decoded, err := decodeImage(bytes.NewReader(data), "image/webp")
+	if err != nil {
+		t.Fatalf("decode WebP: %v", err)
+	}
+	if config.Width != 16 || config.Height != 12 || decoded.Bounds() != image.Rect(0, 0, 16, 12) {
+		t.Fatalf("unexpected WebP dimensions: config=%dx%d, bounds=%v", config.Width, config.Height, decoded.Bounds())
 	}
 }
 

@@ -15,7 +15,7 @@ require (
 	github.com/redis/go-redis/v9 v9.20.1
 	github.com/spf13/viper v1.21.0
 	golang.org/x/crypto v0.53.0
-	golang.org/x/image v0.0.0-20191009234506-e7c1f5e7dbb8
+	golang.org/x/image v0.43.0
 	golang.org/x/sync v0.21.0
 )
 
