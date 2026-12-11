@@ -136,23 +136,25 @@
 > 实测环境：隔离低内存栈（`compose.orbstack.yaml` + `compose.low-memory.yaml` + `compose.bench.yaml` + FP32 BGE + `vit-int8-onnx` + `SHAREO_IMAGE_SEARCH_SCORE_THRESHOLD=0.39` + `SHAREO_PPROF_ADDR=127.0.0.1:6060`），合成负载 10 篇图文帖（含 1 张 4000×3000 12MP JPEG）与 50 会话 / 500 条消息；产物留存 `.local/shareo/eval/stage52/`。
 
 1. **20 VU 吞吐与性能剖析（`k6` + `pprof`，已完成）**：
-   - `grafana/k6:latest`（1.5 vCPU，隔离网络直连 `app:8080`，每档 20 VU × 15s，0% 失败）：
-     - 会话列表（`GET /api/v1/conversations`，50 会话/500 消息鉴权）：**`18,970.4 RPS`**，P50 `0.78 ms` / P95 `2.80 ms` / P99 `35.37 ms`（相对基线 `1,244 RPS` 达 **15.2×**）；
-     - 公开 Feed（热 L1 `sort=hot&page=1`）：**`15,296.1 RPS`**，P50 `0.99 ms` / P95 `3.50 ms` / P99 `10.59 ms`；多页/混合参数：**`22,731.7 RPS`**，P50 `0.67 ms` / P95 `2.08 ms` / P99 `31.42 ms`；
-     - 图片代理（200 完整 GET）：**`23,450.7 RPS`**，P50 `0.67 ms` / P95 `2.22 ms` / P99 `10.72 ms`；`If-None-Match` 304：**`30,698.0 RPS`**，P50 `0.52 ms` / P95 `1.53 ms` / P99 `12.57 ms`；
+   - `grafana/k6:latest`（1.5 vCPU，隔离网络直连 `app:8080`，每档 20 VU × 15s，0% 失败；默认趋势统计为 `P50 / P95 / Max`，未启用 `P99`）：
+     - 会话列表（`GET /api/v1/conversations`，50 会话/500 消息鉴权）：**`18,970.4 RPS`**，P50 `0.78 ms` / P95 `2.80 ms` / Max `35.37 ms`（相对基线 `1,244 RPS` 达 **15.2×**）；
+     - 公开 Feed（热 L1 `sort=hot&page=1`）：**`15,296.1 RPS`**，P50 `0.99 ms` / P95 `3.50 ms` / Max `10.59 ms`；多页/混合参数：**`22,731.7 RPS`**，P50 `0.67 ms` / P95 `2.08 ms` / Max `31.42 ms`；
+     - 图片代理（200 完整 GET）：**`23,450.7 RPS`**，P50 `0.67 ms` / P95 `2.22 ms` / Max `10.72 ms`；`If-None-Match` 304：**`30,698.0 RPS`**，P50 `0.52 ms` / P95 `1.53 ms` / Max `12.57 ms`；
      - 限流阈值内搜索实测（各 10 次）：混合搜贴 P50 `7.46 ms` / P95 `16.91 ms`；语义搜图首次冷载文本塔 `222.88 ms`，稳态 P50 `10.35 ms`。
    - **Go `pprof` 与内存曲线**：
-     - 12MP（4000×3000）大图上传耗时 `244 ms`，瞬时 `inuse_space` 峰值 **`19.73 MB`**（`image.NewYCbCr` 占 `17.63 MB`）；166 万次 `k6` 请求后堆回落至 **`3.65 MB`**（`imageHotCache` `1.05 MB`），`app` 容器内存 **`22.81 MiB`**，零泄漏；
+     - 12MP（4000×3000）大图上传耗时 `244 ms`，瞬时 `inuse_space` 峰值 **`19.73 MB`**（`image.NewYCbCr` 占 `17.63 MB`）；166 万次 `k6` 请求后堆回落至 **`3.65 MB`**（`imageHotCache` 占用 `1.05 MB`），`app` 容器内存 **`22.81 MiB`**，零泄漏；
      - 会话列表 20 VU 期间 10s CPU 剖析总采样 `5.55s`（55.5% 单核），`41.98%` 消耗在 `linux.Syscall6` 网络 I/O，业务与 L1 缓存开销极低；
      - `ai-service` 冷启 `VmRSS` `79.7 MB` → 索引后峰值 `VmHWM` `574.1 MB` → `120s` 视觉塔自动卸载回落至 `VmRSS` **`352.2 MB`**（容器 `327.1 MiB`，四核心服务总计 `417.3 MiB`）。
 2. **真实 LLM 并发 Bot 与依赖故障注入（已完成，除浏览器冒烟外）**：
    - **多会话并发 Bot（真实 `deepseek-v4-flash`）**：3 会话并行 + 会话 1 连发 2 条（共 4 任务），总耗时 **`5,108 ms`**（单任务累加 `11,644 ms`，并发加速 **`2.28×`**），`bot_task_outbox` 全部进入 `replied` 终态，同会话 2 条回复 `reply_message_id`（`515 < 516`）严格保序；
+   - **Bot 停机有限排空不 ACK 与重启重领（`llm-fixture`）**：延迟 `8s`、`SHAREO_AI_BOT_DRAIN_TIMEOUT_SECONDS=1.5` 下对在途任务的 `ai-service` 执行 `docker stop`（`SIGTERM`），`3.57s` 内完成有限排空退出；停机后 `XPENDING shareo:stream:bot_tasks ai-workers = 1`（未提前 ACK）、`bot_task_outbox` 维持 `published`；重启 `ai-service` 后自动重领并完成回复（`replied`），`XPENDING` 归 `0`（PASS）；
    - **依赖故障注入矩阵**：
      - 非法 `X-Internal-Token` 回调 `/internal/bot/reply` → 返回 **HTTP `401`**（PASS）；
+     - `llm-fixture` 超时（延迟 `5s` > `SHAREO_AI_LLM_TIMEOUT_SECONDS=1.5`）→ `bot_task_outbox` 进入 `replied`，落库确定性兜底回复「`AI 当前暂不可用，请稍后重试。`」（PASS）；
      - 停止 `ai-service` → `/healthz`、`feed`、`conversations` 均 `200`，`/api/v1/search/images` 返回 **`503`**；重启后恢复 `200`（PASS）；
      - 停止 `redis` → 匿名公开 `feed` 保持 `200`，**未命中 L1 的冷 token** 访问 `/api/v1/auth/me` 与 `/api/v1/conversations` 立即 fail-closed 返回 **`503`**，重启后恢复 `200`（PASS；注：L1 鉴权缓存 TTL 窗口内的热 token 仍会短时命中本地 L1）；
      - 停止 `postgres` → 未缓存 `feed` 与 `conversations` 返回 **`500`**，重启后恢复 `200`（PASS）；
-     - 停止 `minio` → `feed` 保持 `200`；本轮测试的图片已被索引阶段预热进 Go `imageHotCache`（仍返回 `200`），冷对象驱逐后的 502/503 退化路径留待补充验证；
+     - 停止 `minio` → `feed` 保持 `200`；重启 `app` 清空进程内 `imageHotCache`（默认 `24 MiB`）后访问冷图片代理返回非 `200`（实测 **HTTP `404`**，不伪造成功；注：`upload_handler.go` 当前仅对 `ErrR2Unavailable` 返回 `503`，其余对象存储错误映射为 `404`），重启 `minio` 后恢复 `200`（PASS）；
    - **浏览器端到端冒烟（`scripts/test_browser_smoke.sh`）**：本机未安装 `playwright-cli`，待具备 Playwright 环境后补跑。
 3. **剩余收口与正式归档（待执行）**：
    - 在具备 `sqlc` 的环境核验 `sqlc generate` 零 diff（本机未安装 `sqlc`）；
