@@ -113,12 +113,15 @@ def evaluate_rag(
                 continue
 
             # Send message to bot
+            global _last_send_started
+            _last_send_started = None
             started = time.perf_counter()
             source_id = _send_message(client, token, conv_id, question)
+            effective_started = _last_send_started if _last_send_started is not None else started
             if not source_id:
                 failed_queries += 1
                 failure_categories["send_failed"] = failure_categories.get("send_failed", 0) + 1
-                elapsed = (time.perf_counter() - started) * 1000
+                elapsed = (time.perf_counter() - effective_started) * 1000
                 metrics["source_hit"].append(0.0)
                 metrics["source_coverage"].append(0.0)
                 metrics["complete_source_coverage"].append(0.0)
@@ -146,7 +149,7 @@ def evaluate_rag(
 
             # Wait for bot reply
             bot_message = _wait_for_bot_reply(client, token, conv_id, source_id, timeout=120)
-            elapsed = (time.perf_counter() - started) * 1000
+            elapsed = (time.perf_counter() - effective_started) * 1000
             metrics["total_latency_ms"].append(elapsed)
 
             if not bot_message:
@@ -373,16 +376,38 @@ def _ensure_conversation(client: httpx.Client, token: str, bot_id: int) -> int |
     return None
 
 
+_last_send_started: float | None = None
+
+
+def _retry_after_seconds(response: httpx.Response) -> float:
+    raw = (response.headers.get("Retry-After") or "").strip()
+    if raw:
+        try:
+            wait_s = float(raw)
+        except ValueError:
+            wait_s = 5.0
+    else:
+        wait_s = 5.0
+    return max(1.0, min(wait_s, 65.0))
+
+
 def _send_message(client: httpx.Client, token: str, conv_id: int, content: str) -> int | None:
-    resp = client.post(
-        f"/api/v1/conversations/{conv_id}/messages",
-        json={"content": content},
-        cookies={"token": token},
-    )
-    if resp.status_code == 200:
-        data = resp.json()
-        if data.get("code") == 0:
-            return data["data"]["id"]
+    global _last_send_started
+    for _attempt in range(20):
+        _last_send_started = time.perf_counter()
+        resp = client.post(
+            f"/api/v1/conversations/{conv_id}/messages",
+            json={"content": content},
+            cookies={"token": token},
+        )
+        if resp.status_code == 429:
+            time.sleep(_retry_after_seconds(resp))
+            continue
+        if resp.status_code == 200:
+            data = resp.json()
+            if data.get("code") == 0:
+                return data["data"]["id"]
+        return None
     return None
 
 

@@ -81,6 +81,18 @@ def _ids(mode: str, body: dict[str, Any]) -> list[int]:
     return [int(item.get("post_id", item.get("id"))) for item in items]
 
 
+def _retry_after_seconds(response: httpx.Response) -> float:
+    raw = (response.headers.get("Retry-After") or "").strip()
+    if raw:
+        try:
+            wait_s = float(raw)
+        except ValueError:
+            wait_s = 5.0
+    else:
+        wait_s = 5.0
+    return max(1.0, min(wait_s, 65.0))
+
+
 def evaluate(
     base_url: str,
     ai_url: str,
@@ -133,8 +145,13 @@ def evaluate(
                 ),
             )
             for mode, client, method, path, kwargs in requests:
-                started = time.perf_counter()
-                response = client.request(method, path, **kwargs)
+                for _attempt in range(20):
+                    started = time.perf_counter()
+                    response = client.request(method, path, **kwargs)
+                    if response.status_code == 429:
+                        time.sleep(_retry_after_seconds(response))
+                        continue
+                    break
                 response.raise_for_status()
                 latency = (time.perf_counter() - started) * 1000
                 ids = _ids(mode, response.json())

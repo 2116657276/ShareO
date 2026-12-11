@@ -79,7 +79,10 @@ def load_tasks(path: Path) -> list[dict[str, Any]]:
     if len(tasks) != 36:
         raise ValueError(f"Agent dataset must contain 36 tasks, got {len(tasks)}")
     for index, task in enumerate(tasks, 1):
-        if not task.get("question") or task.get("label_status") != "complete":
+        if not task.get("question") or task.get("label_status") not in {
+            "complete",
+            "source_reviewed_v2",
+        }:
             raise ValueError(f"task {index} is missing a completed label")
         if not isinstance(task.get("expected_source_post_ids"), list):
             raise ValueError(f"task {index} expected_source_post_ids must be a list")
@@ -92,18 +95,40 @@ def load_tasks(path: Path) -> list[dict[str, Any]]:
     return tasks
 
 
+_last_send_started: float | None = None
+
+
+def _retry_after_seconds(response: httpx.Response) -> float:
+    raw = (response.headers.get("Retry-After") or "").strip()
+    if raw:
+        try:
+            wait_s = float(raw)
+        except ValueError:
+            wait_s = 5.0
+    else:
+        wait_s = 5.0
+    return max(1.0, min(wait_s, 65.0))
+
+
 def _send_agent_message(
     client: httpx.Client, token: str, conversation_id: int, content: str
 ) -> int | None:
-    response = client.post(
-        f"/api/v1/conversations/{conversation_id}/messages",
-        json={"content": content, "ai_mode": "agent"},
-        cookies={"token": token},
-    )
-    if response.status_code == 200:
-        data = response.json()
-        if data.get("code") == 0:
-            return int(data["data"]["id"])
+    global _last_send_started
+    for _attempt in range(20):
+        _last_send_started = time.perf_counter()
+        response = client.post(
+            f"/api/v1/conversations/{conversation_id}/messages",
+            json={"content": content, "ai_mode": "agent"},
+            cookies={"token": token},
+        )
+        if response.status_code == 429:
+            time.sleep(_retry_after_seconds(response))
+            continue
+        if response.status_code == 200:
+            data = response.json()
+            if data.get("code") == 0:
+                return int(data["data"]["id"])
+        return None
     return None
 
 
@@ -340,19 +365,22 @@ def evaluate_agent(
             return {"error": "failed to create isolated bot conversation"}
 
         for task in tasks:
+            global _last_send_started
             token = first_token
+            _last_send_started = None
             started = time.perf_counter()
             source_id = (
                 _send_agent_message(client, token, conversation_id, task["question"])
                 if token and conversation_id
                 else None
             )
+            effective_started = _last_send_started if _last_send_started is not None else started
             reply = (
                 _wait_for_reply(client, token, conversation_id, source_id)
                 if source_id and conversation_id
                 else None
             )
-            elapsed = (time.perf_counter() - started) * 1000
+            elapsed = (time.perf_counter() - effective_started) * 1000
             latencies.append(elapsed)
             expected_ids = {int(value) for value in task["expected_source_post_ids"]}
             expected_tools = {str(value) for value in task["expected_tools"]}
