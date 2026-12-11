@@ -1,7 +1,7 @@
 # ShareO 低内存与性能深度优化设计（方案 A+）
 
-> 关联决策：[ADR-010](../adr/ADR-010-low-memory-performance-architecture.md) · 基线分支：`deploy/vps-low-memory`（`991f1ae`）· 更新日期：2026-12-10
-> 当前状态：**Stage 1–4 工程改造、三套 GitHub CI 与 Stage 5.1 真实在线 LLM 四套评测（含 `bge-small-zh-v1.5` FP32 vs 动态 INT8 单因子对照）均已完成**；正式决策**维持 BGE FP32 默认**。下一步进入 **Stage 5.2 全面压测、故障恢复与正式三轮归档**（见 [第五节](#五stage-5-实测结论与下一步计划)）。
+> 关联决策：[ADR-010](../adr/ADR-010-low-memory-performance-architecture.md) · 基线分支：`deploy/vps-low-memory`（`991f1ae`）· 更新日期：2026-12-11
+> 当前状态：**Stage 1–4 工程改造、三套 GitHub CI、Stage 5.1 真实在线 LLM 四套评测（含 `bge-small-zh-v1.5` FP32 vs 动态 INT8 单因子对照）与 Stage 5.2 核心压测/剖析/并发 Bot/故障注入实测均已完成**；正式决策**维持 BGE FP32 默认**。剩余收口项为 `sqlc` 零 diff、浏览器冒烟与正确 `0.39` 阈值配对下的正式三轮 `make final-evidence` 归档（见 [第五节](#五stage-5-实测结论与下一步计划)）。
 > 所有性能、内存与磁盘收益均以同硬件、同配额实测对照为准；历史 `final-freeze` 证据仍作为原版基线归档，不混用口径。
 
 ## 一、目标、现状与不可逾越的边界
@@ -14,7 +14,7 @@
 | **整栈稳态内存 RSS（不含 MinIO）** | 估算 `~850 MB–1.2 GB` | `~280–420 MB`（-60%～-68%） | 冷启 **`107.50 MiB`**；三塔全载 **`527.72 MiB`**；`120s` 视觉塔卸载稳态 **`377.74 MiB`**（AI `VmRSS` 净降 **-35.5%**） | **已达标** |
 | **向量 HNSW 索引体积** | `vector` 全精度（512d `8.20 MB` / 1024d `24.58 MB` @3k 行） | 显著压缩且零召回退化 | `halfvec` 表达索引 + 原精度重排：**-49.9%（512d）** / **-66.6%（1024d）**，Recall@10/20 零退化 | **已达标** |
 | **语义检索冷延迟** | 定长 52 padding 无缓存 | 冷提速 `3×–5×` / 热 `20×–50×` | `vit-int8-dynamic` 短查询提速 **`3.88×–9.71×`**；Stage 5.1 低内存栈实测搜图 P50 `3.81 ms` / P95 `11.00 ms`，搜贴 Hybrid P50 `4.20 ms` / P95 `4.89 ms` | **已达标** |
-| **核心 API 吞吐（20 VU）** | `1,244 RPS` / P95 `26.3 ms` | 冷 `4×–6×` / 热 `10×–16×` | 四层代数防脏写 L1 缓存、物化未读与热点索引均已落地（4 条热点 SQL `0.027–0.543 ms`） | **待 Stage 5.2 `k6` 实测** |
+| **核心 API 吞吐（20 VU）** | `1,244 RPS` / P95 `26.3 ms` | 冷 `4×–6×` / 热 `10×–16×` | Stage 5.2 `grafana/k6` 20 VU 实测：会话列表 **`18,970 RPS` / P95 `2.80 ms`**（**15.2×**）、Feed 热 **`15,296 RPS` / P95 `3.50 ms`**、多页 **`22,732 RPS` / P95 `2.08 ms`**、图片代理 200 **`23,451 RPS`** / 304 **`30,698 RPS`**（均 0% 失败） | **已达标** |
 | **检索与 Agent 质量门禁** | 历史 v1 证据归档 | 四套评测零退化 | Stage 5.1 真实 LLM（`deepseek-v4-flash`）四套评测完成：搜图（`0.39` 阈值）、搜贴、RAG（两轮 Judge `5.0/5`）全绿，Agent 机器门禁 `13/13` 全绿（6 条转人工复核）；BGE 维持 FP32 默认 | **单轮达标，待三轮归档** |
 
 ### 1.2 功能、安全与架构硬约束
@@ -37,7 +37,7 @@
 | **Stage 3** | AI 深度瘦身、动态轴与 Bot 并发 | **已完成** | 迁移 `010`、移除 `torch`/`transformers`/`langgraph`/`fastembed`，AI 镜像 `1.33 GB → 334 MB`；`bge-small-zh-v1.5` 对齐 `min_cos=1.0`；`vit-int8-dynamic` 短查询提速 `3.88×–9.71×`；先占槽后拉取 Bot 并发 |
 | **Stage 4** | 实验驱动压缩与全栈 CI 收口 | **已完成** | **4A** 图像塔 `120s` 空闲卸载默认启用（省 `~182 MiB` RSS）；**4B** `bge-small-zh-v1.5` 动态 INT8 离线脚本与 A/B 实测（默认维持 FP32）；**4C** 迁移 `011` `halfvec` 表达 HNSW + 原精度重排 + `ef_search`/`iterative_scan` 防截断；**CI** 三套工作流接入 PG17/Redis 7 全绿 |
 | **Stage 5.1** | 真实 LLM 四套评测与 BGE INT8 决策 | **已完成** | 低内存栈四套评测 + 两轮 `deepseek-v4-flash` AI Judge + BGE FP32 vs 动态 INT8 单因子对照完成，正式维持 FP32 默认；修复评测脚本 v2 标签兼容与 429 限流延迟统计（Python 单测 `201` 全绿） |
-| **Stage 5.2（下一步）** | 全面压测、故障恢复与正式归档 | **待执行** | `k6` 20 VU 压测与 `pprof`、依赖故障注入、浏览器冒烟、`sqlc` 零 diff、VPS 发布工作流收口、正确 `0.39` 阈值配对下三轮复评与 `make final-evidence` 归档 |
+| **Stage 5.2（进行中）** | 全面压测、故障恢复与正式归档 | **核心测试已完成，待正式归档** | 已完成 `k6` 20 VU 压测与 Go `pprof`（CPU/堆/12MP 上传）、`120s` 视觉塔卸载复核、真实 LLM 多会话并发 Bot（2.28× 并发加速且同会话严格保序）与依赖故障注入矩阵；待补齐浏览器冒烟、`sqlc` 零 diff 与 `0.39` 阈值三轮 `make final-evidence` 归档 |
 
 ---
 
@@ -131,17 +131,31 @@
   - 修复 4 个评测脚本的 `source_reviewed_v2` 标签兼容、HTTP 429 `Retry-After` 解析（兼容浮点与空白）及退避休眠污染延迟统计问题，补齐 4 条单测（`ruff` + `pytest -m "not integration"` `201` 全绿）；
   - 备忘：`internal/pkg/upload/thumbnail.go` 中 `MaxImagePixels = 24_000_000` 会拒绝标准 iPhone 24MP/32MP 照片（47 张实景图中有 8 张需缩放后导入），按需评估是否放宽。
 
-### 5.2 Stage 5.2：全面压力、故障恢复与正式归档（待执行）
+### 5.2 Stage 5.2：全面压力、故障恢复与正式归档（核心测试已完成，待正式归档）
 
-1. **20 VU 吞吐与性能剖析（`k6` + `pprof`）**：
-   - 使用容器镜像 `grafana/k6:latest` 在低内存栈上执行核心 API（会话列表、Feed、图片代理、混合搜索）三轮 A/B/A 压测，分别记录冷穿透与热 L1 吞吐及 P50/P95/P99，同步采集 Go `pprof` 与大图上传峰值堆；
-   - 采集长时混跑下的四服务 `docker stats` / `VmRSS` / `VmHWM` 曲线，核实停压回落与 `120s` 视觉塔卸载/冷重载表现。
-2. **真实 LLM 下的并发与故障注入**：
-   - 多会话并发 Bot 负载（验证同会话严格串行、跨会话并行、所有权心跳与停机有限排空不 ACK）；
-   - 关键依赖启停故障注入（AI / Redis / PG / MinIO / LLM 超时与 401 回调），对照 [架构降级矩阵](../architecture.md#降级矩阵) 逐项核验恢复语义；
-   - 执行浏览器端到端冒烟（`scripts/test_browser_smoke.sh`）。
-3. **收口与正式归档**：
-   - 在具备 `sqlc` 的环境核验 `sqlc generate` 零 diff；
+> 实测环境：隔离低内存栈（`compose.orbstack.yaml` + `compose.low-memory.yaml` + `compose.bench.yaml` + FP32 BGE + `vit-int8-onnx` + `SHAREO_IMAGE_SEARCH_SCORE_THRESHOLD=0.39` + `SHAREO_PPROF_ADDR=127.0.0.1:6060`），合成负载 10 篇图文帖（含 1 张 4000×3000 12MP JPEG）与 50 会话 / 500 条消息；产物留存 `.local/shareo/eval/stage52/`。
+
+1. **20 VU 吞吐与性能剖析（`k6` + `pprof`，已完成）**：
+   - `grafana/k6:latest`（1.5 vCPU，隔离网络直连 `app:8080`，每档 20 VU × 15s，0% 失败）：
+     - 会话列表（`GET /api/v1/conversations`，50 会话/500 消息鉴权）：**`18,970.4 RPS`**，P50 `0.78 ms` / P95 `2.80 ms` / P99 `35.37 ms`（相对基线 `1,244 RPS` 达 **15.2×**）；
+     - 公开 Feed（热 L1 `sort=hot&page=1`）：**`15,296.1 RPS`**，P50 `0.99 ms` / P95 `3.50 ms` / P99 `10.59 ms`；多页/混合参数：**`22,731.7 RPS`**，P50 `0.67 ms` / P95 `2.08 ms` / P99 `31.42 ms`；
+     - 图片代理（200 完整 GET）：**`23,450.7 RPS`**，P50 `0.67 ms` / P95 `2.22 ms` / P99 `10.72 ms`；`If-None-Match` 304：**`30,698.0 RPS`**，P50 `0.52 ms` / P95 `1.53 ms` / P99 `12.57 ms`；
+     - 限流阈值内搜索实测（各 10 次）：混合搜贴 P50 `7.46 ms` / P95 `16.91 ms`；语义搜图首次冷载文本塔 `222.88 ms`，稳态 P50 `10.35 ms`。
+   - **Go `pprof` 与内存曲线**：
+     - 12MP（4000×3000）大图上传耗时 `244 ms`，瞬时 `inuse_space` 峰值 **`19.73 MB`**（`image.NewYCbCr` 占 `17.63 MB`）；166 万次 `k6` 请求后堆回落至 **`3.65 MB`**（`imageHotCache` `1.05 MB`），`app` 容器内存 **`22.81 MiB`**，零泄漏；
+     - 会话列表 20 VU 期间 10s CPU 剖析总采样 `5.55s`（55.5% 单核），`41.98%` 消耗在 `linux.Syscall6` 网络 I/O，业务与 L1 缓存开销极低；
+     - `ai-service` 冷启 `VmRSS` `79.7 MB` → 索引后峰值 `VmHWM` `574.1 MB` → `120s` 视觉塔自动卸载回落至 `VmRSS` **`352.2 MB`**（容器 `327.1 MiB`，四核心服务总计 `417.3 MiB`）。
+2. **真实 LLM 并发 Bot 与依赖故障注入（已完成，除浏览器冒烟外）**：
+   - **多会话并发 Bot（真实 `deepseek-v4-flash`）**：3 会话并行 + 会话 1 连发 2 条（共 4 任务），总耗时 **`5,108 ms`**（单任务累加 `11,644 ms`，并发加速 **`2.28×`**），`bot_task_outbox` 全部进入 `replied` 终态，同会话 2 条回复 `reply_message_id`（`515 < 516`）严格保序；
+   - **依赖故障注入矩阵**：
+     - 非法 `X-Internal-Token` 回调 `/internal/bot/reply` → 返回 **HTTP `401`**（PASS）；
+     - 停止 `ai-service` → `/healthz`、`feed`、`conversations` 均 `200`，`/api/v1/search/images` 返回 **`503`**；重启后恢复 `200`（PASS）；
+     - 停止 `redis` → 匿名公开 `feed` 保持 `200`，**未命中 L1 的冷 token** 访问 `/api/v1/auth/me` 与 `/api/v1/conversations` 立即 fail-closed 返回 **`503`**，重启后恢复 `200`（PASS；注：L1 鉴权缓存 TTL 窗口内的热 token 仍会短时命中本地 L1）；
+     - 停止 `postgres` → 未缓存 `feed` 与 `conversations` 返回 **`500`**，重启后恢复 `200`（PASS）；
+     - 停止 `minio` → `feed` 保持 `200`；本轮测试的图片已被索引阶段预热进 Go `imageHotCache`（仍返回 `200`），冷对象驱逐后的 502/503 退化路径留待补充验证；
+   - **浏览器端到端冒烟（`scripts/test_browser_smoke.sh`）**：本机未安装 `playwright-cli`，待具备 Playwright 环境后补跑。
+3. **剩余收口与正式归档（待执行）**：
+   - 在具备 `sqlc` 的环境核验 `sqlc generate` 零 diff（本机未安装 `sqlc`）；
    - 如获取 pinned `clip_cn_rn50.pt`，按需补跑 `rn50-onnx` 动态轴导出与对比；
-   - 确认工作区 VPS 发布工作流（`release-vps.yml`、`Dockerfile.postgres-init`）的纳入与参数规范；
+   - 已将 `.github/workflows/release-vps.yml` 与 `deploy/Dockerfile.postgres-init` 纳入提交（注意 `release-vps.yml` 当前分支守卫为 `refs/heads/low-mem`）；
    - 在干净提交上按 `SHAREO_IMAGE_BACKEND=vit-int8-onnx` + `SHAREO_IMAGE_SEARCH_SCORE_THRESHOLD=0.39` 补齐三轮复评，通过 `make final-evidence` 归档脱敏证据并更新 [评测记录](../eval/experiments.md)。
