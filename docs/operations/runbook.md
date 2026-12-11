@@ -130,10 +130,10 @@ Go、AI 和 MinIO 镜像的运行身份为 UID/GID `10001:10001`，运行日志�
 
 ## 低内存 VPS 部署
 
-> 分阶段性能与激进资源优化计划（方案 A+）见 [低内存与性能深度优化设计](../design/low-memory-optimization.md) 与 [ADR-010](../adr/ADR-010-low-memory-performance-architecture.md)。当前 **Stage 0 静态基线与 Stage 1–4 已实施**：
+> 分阶段性能与激进资源优化计划（方案 A+）见 [低内存与性能深度优化设计](../design/low-memory-optimization.md) 与 [ADR-010](../adr/ADR-010-low-memory-performance-architecture.md)。当前 **Stage 0–4 与 Stage 5.1 真实 LLM 评测已完成**：
 > - `deploy/compose.low-memory.yaml` 默认启用 PG 低内存/低 WAL（`shared_buffers=96MB`、`max_connections=25`、`max_wal_size=256MB`、`wal_compression=lz4`）、Redis 48 MB `volatile-lru` 与 AOF 重写、连接池/日志环境变量（`SHAREO_DB_MAX_OPEN_CONNS=10`、`SHAREO_REDIS_POOL_SIZE=8`、`SHAREO_LOG_LEVEL=info`、`SHAREO_DISABLE_ACCESS_LOG=true`）与 AI 图像塔空闲卸载（`SHAREO_AI_IMAGE_TOWER_IDLE_UNLOAD_SECONDS=120`），全部容器统一启用 `json-file` 日志轮转（`10m × 3`）。
 > - 对象清理改由 `upload_cleanup_tasks` 持久重试；Redis Streams 由后台执行消费组安全 `XTRIM MINID` 裁剪；会话未读计数、Bot outbox 终态索引与 `halfvec` HNSW 表达索引由 `009`–`011` 维护（`002`/`005` 已在检测到 `*_halfvec` 索引存在时跳过旧全精度 HNSW 重建，重复执行 `scripts/bootstrap_postgres.sh` 幂等安全）。
-> - 文本编码器默认仍使用 FP32 `bge-small-zh-v1.5`；如需试验 Stage 4B 动态 INT8 离线包，可在宿主机 `export` 环境执行 `scripts/quantize_text_encoder.py` 并通过 `SHAREO_AI_TEXT_ARTIFACT_DIR` 挂载（待在线 LLM 评测确认零退化后再考虑切默认）。
+> - 文本编码器按 Stage 5.1 真实 LLM 评测裁定**维持 FP32 `bge-small-zh-v1.5` 默认**；如需在极端内存受限环境试验混合精度动态 INT8 离线包，可在宿主机 `export` 环境执行 `scripts/quantize_text_encoder.py`（默认 `--preset mixed` 保留 `Attention` 为 FP32，亦支持 `conservative`/`full` 与 `--exclude-node-patterns`）并通过 `SHAREO_AI_TEXT_ARTIFACT_DIR` 挂载。
 > - Go 运行镜像已切换为内嵌静态资源的 `FROM scratch`（内置 `-healthcheck` 与可写 `/tmp`）；多实例水平扩展时须显式配置 `SHAREO_MULTI_NODE_PRESENCE=true`。
 
 低内存配置保留原有 Web、Bot、正文检索及语义搜图。建议先用 RN50，并在新部署前测量整栈

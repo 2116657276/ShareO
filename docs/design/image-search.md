@@ -32,15 +32,13 @@
 
 不存在、非 approved 或软删除帖子对索引载荷返回 404，worker 收到后幂等删除旧向量。
 
-## 模型与 collection
+## 模型与向量表
 
-- 模型：`OFA-Sys/chinese-clip-vit-base-patch16`。
-- revision：`36e679e65c2a2fead755ae21162091293ad37834`。
-- 设备：CUDA → MPS → CPU。
-- 向量：归一化 512 维，cosine。
-- point ID：`image_id`。
-- payload：`post_id`、`image_id`、`object_key`、`created_at`、`model_revision`。
-- `post_id` 建payload index；维度或距离不兼容时拒绝启动，不覆盖数据。
+- 默认原版后端：`OFA-Sys/chinese-clip-vit-base-patch16`（revision `36e679e65c2a2fead755ae21162091293ad37834`，512 维，写入 `ai.image_embeddings`）。
+- 低内存 ONNX 离线后端：`rn50-onnx`（1024 维，写入 `ai.image_embeddings_rn50`）与 `vit-int8-onnx`（512 维动态轴 INT8，写入 `ai.image_embeddings_vit_int8`），通过 `SHAREO_AI_IMAGE_ARTIFACT_DIR` 挂载并校验 `manifest.json` SHA-256。
+- 索引与重排：4 张向量表统一采用 `(embedding::halfvec(D)) halfvec_cosine_ops` 表达 HNSW 索引配合基础 `vector(D)` 列二阶段精确重排；大候选集与 `model_revision` 过滤在事务内局部调整 `hnsw.ef_search` 与 `hnsw.iterative_scan`。
+- 空闲卸载：支持 `SHAREO_AI_IMAGE_TOWER_IDLE_UNLOAD_SECONDS`（代码默认 `0`，低内存 Compose 默认 `120`），空闲超时仅卸载视觉塔 ORT session，保留文本塔、`/readyz/image-search` 的 `ready` 语义与在线搜图能力，新图索引时按需热重载。
+- 设备：CUDA → MPS → CPU；向量均为 L2 归一化 cosine；主键 `image_id`，元数据含 `post_id`、`object_key`、`created_at`、`model_revision`；维度不兼容时拒绝启动，不覆盖数据。
 
 ## 幂等与恢复
 

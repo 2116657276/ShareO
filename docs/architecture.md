@@ -1,6 +1,6 @@
 # ShareO 架构
 
-> 运行入口更新于 2026-11-23。部署与故障排查见 [运行手册](operations/runbook.md)，评测证据见 [Final Freeze 证据归档](evidence/final-freeze/README.md)，低内存分支的深度性能与资源优化路线见 [ADR-010](adr/ADR-010-low-memory-performance-architecture.md) 与 [低内存与性能深度优化设计](design/low-memory-optimization.md)。
+> 更新于 2026-12-09。部署与故障排查见 [运行手册](operations/runbook.md)，评测证据见 [Final Freeze 证据归档](evidence/final-freeze/README.md)，低内存分支的深度性能与资源优化路线见 [ADR-010](adr/ADR-010-low-memory-performance-architecture.md) 与 [低内存与性能深度优化设计](design/low-memory-optimization.md)。
 
 ## 服务拓扑
 
@@ -30,7 +30,7 @@
 | 登录令牌、缓存、在线状态 | Go | Go | Feed/在线状态使用 TTL；受保护请求当前必须先通过 Redis 令牌校验，再用 PostgreSQL `session_version` 做持久化撤销判断 |
 | `index_post`、`bot_tasks` | Go 生产、Python 消费 | Go/Python | 四次处理、重领、最终 ACK |
 | `bot_task_outbox` | Go 事务写入、Go publisher 标记 | Go | Redis 故障/重启后按退避补发 |
-| `ai.image_embeddings`、`ai.post_chunk_embeddings` | Python | Python；Go 获取搜索结果 | 幂等事件、回填、对账 |
+| `ai` schema 向量表（`image_embeddings*`、`post_chunk_embeddings`） | Python | Python；Go 获取搜索结果 | 幂等事件、回填、指纹对账（`halfvec` 表达 HNSW + 原精度重排） |
 | LLM 回答候选 | Python | Go 回调接收 | 重试或固定兜底 |
 
 PostgreSQL 是业务真相；初始化脚本只建立 schema 并写入固定 Bot 引导记录，运行时业务写入由 Go 独占。`ai` schema 中的 pgvector 表是可重建派生数据，Redis Stream 不承担长期业务事实。
