@@ -159,3 +159,34 @@ def test_query_cache_isolates_fp32_and_int8_revisions(tmp_path, monkeypatch):
     v_int8 = int8_emb.embed_query("相同查询")
     assert v_fp32[0] == pytest.approx(1.0)
     assert v_int8[0] == pytest.approx(-1.0)
+
+
+def test_quantize_text_encoder_mixed_preset_and_node_exclusion():
+    import importlib.util
+
+    script_path = Path(__file__).resolve().parents[2] / "scripts" / "quantize_text_encoder.py"
+    spec = importlib.util.spec_from_file_location("quantize_text_encoder", script_path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    assert module.QUANT_PRESETS["mixed"] == ["MatMul", "Gemm", "Gather"]
+    assert module.QUANT_PRESETS["conservative"] == ["MatMul", "Gemm"]
+    assert module.QUANT_PRESETS["full"] is None
+
+    graph_nodes = [
+        "Attention_0",
+        "/encoder/layer.0/output/dense/MatMul",
+        "/encoder/layer.3/intermediate/dense/MatMul",
+        "/encoder/layer.3/output/dense/MatMul",
+    ]
+    excluded = module.resolve_nodes_to_exclude(
+        graph_nodes,
+        nodes_to_exclude=[" Attention_0 ", ""],
+        exclude_node_patterns=["layer.3"],
+    )
+    assert excluded == [
+        "/encoder/layer.3/intermediate/dense/MatMul",
+        "/encoder/layer.3/output/dense/MatMul",
+        "Attention_0",
+    ]

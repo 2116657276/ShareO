@@ -18,8 +18,6 @@ import tempfile
 from pathlib import Path
 
 import numpy as np
-import onnx
-from onnxruntime.quantization import QuantType, quantize_dynamic
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 AI_SERVICE_DIR = REPO_ROOT / "ai-service"
@@ -62,9 +60,19 @@ VERIFICATION_SAMPLES: list[tuple[str, str]] = [
     ),
 ]
 
-_WEIGHT_TYPES = {
-    "qint8": QuantType.QInt8,
-    "quint8": QuantType.QUInt8,
+_VALID_WEIGHT_TYPES = ("qint8", "quint8")
+
+# Preset quantization strategies for bge-small-zh-v1.5 ONNX graphs:
+# - mixed (default): quantize MatMul/Gemm/Gather while keeping fused Attention
+#   nodes in FP32, eliminating the primary cosine drift source while preserving
+#   ~66.5% size reduction.
+# - conservative: quantize only MatMul/Gemm (keep both Attention and Embedding
+#   Gather layers in FP32) for maximum numerical fidelity (~33% size reduction).
+# - full: ORT default dynamic INT8 across all supported ops (~75.9% reduction).
+QUANT_PRESETS: dict[str, list[str] | None] = {
+    "mixed": ["MatMul", "Gemm", "Gather"],
+    "conservative": ["MatMul", "Gemm"],
+    "full": None,
 }
 
 
@@ -73,20 +81,51 @@ def _sha256_file(path: Path) -> str:
         return hashlib.file_digest(source, "sha256").hexdigest()
 
 
+def resolve_nodes_to_exclude(
+    node_names: list[str],
+    *,
+    nodes_to_exclude: list[str] | None = None,
+    exclude_node_patterns: list[str] | None = None,
+) -> list[str]:
+    """Resolve exact node names and substring patterns against ONNX graph nodes."""
+    excluded: set[str] = set()
+    for name in nodes_to_exclude or []:
+        cleaned = name.strip()
+        if cleaned:
+            excluded.add(cleaned)
+    patterns = [p.strip() for p in (exclude_node_patterns or []) if p.strip()]
+    if patterns:
+        for node_name in node_names:
+            if any(pattern in node_name for pattern in patterns):
+                excluded.add(node_name)
+    return sorted(excluded)
+
+
 def quantize_text_bundle(
     *,
     source: Path,
     output: Path,
     model_name: str = DEFAULT_MODEL_NAME,
+    preset: str = "mixed",
     weight_type: str = "qint8",
     per_channel: bool = True,
     op_types: list[str] | None = None,
+    nodes_to_exclude: list[str] | None = None,
+    exclude_node_patterns: list[str] | None = None,
     min_cosine: float = 0.97,
     min_non_empty_cosine: float = 0.985,
     overwrite: bool = False,
 ) -> dict:
-    if weight_type not in _WEIGHT_TYPES:
+    if weight_type not in _VALID_WEIGHT_TYPES:
         raise ValueError(f"Unsupported weight_type: {weight_type}")
+    if preset not in QUANT_PRESETS:
+        raise ValueError(f"Unsupported preset: {preset}")
+
+    import onnx
+    from onnxruntime.quantization import QuantType, quantize_dynamic
+
+    weight_type_enum = {"qint8": QuantType.QInt8, "quint8": QuantType.QUInt8}[weight_type]
+    effective_op_types = op_types if op_types is not None else QUANT_PRESETS[preset]
 
     source_root, source_onnx, source_tokenizer = _resolve_onnx_text_bundle(
         artifact_dir=str(source),
@@ -112,12 +151,21 @@ def quantize_text_bundle(
         target_onnx = staging_dir / "model.onnx"
         target_tokenizer = staging_dir / "tokenizer.json"
 
+        source_graph = onnx.load(str(source_onnx), load_external_data=False)
+        graph_node_names = [node.name for node in source_graph.graph.node if node.name]
+        resolved_excluded_nodes = resolve_nodes_to_exclude(
+            graph_node_names,
+            nodes_to_exclude=nodes_to_exclude,
+            exclude_node_patterns=exclude_node_patterns,
+        )
+
         quantize_dynamic(
             model_input=str(source_onnx),
             model_output=str(target_onnx),
-            weight_type=_WEIGHT_TYPES[weight_type],
+            weight_type=weight_type_enum,
             per_channel=per_channel,
-            op_types_to_quantize=op_types,
+            op_types_to_quantize=effective_op_types,
+            nodes_to_exclude=resolved_excluded_nodes or None,
             extra_options={"DefaultTensorType": onnx.TensorProto.FLOAT},
         )
         shutil.copy2(source_tokenizer, target_tokenizer)
@@ -128,10 +176,14 @@ def quantize_text_bundle(
         }
         manifest = {
             "model_name": model_name,
-            "quantization": "dynamic-int8",
+            "quantization": f"dynamic-int8-{preset}",
+            "preset": preset,
             "weight_type": weight_type,
             "per_channel": per_channel,
-            "op_types_to_quantize": op_types if op_types is not None else "default",
+            "op_types_to_quantize": (
+                effective_op_types if effective_op_types is not None else "default"
+            ),
+            "nodes_to_exclude": resolved_excluded_nodes,
             "source_model_file": source_onnx.name,
             "source_model_sha256": _sha256_file(source_onnx),
             "files": files,
@@ -188,6 +240,9 @@ def quantize_text_bundle(
     summary = {
         "source_root": str(source_root),
         "output": str(output),
+        "preset": preset,
+        "op_types_to_quantize": effective_op_types if effective_op_types is not None else "default",
+        "excluded_node_count": len(resolved_excluded_nodes),
         "manifest_revision": int8_model.manifest_revision,
         "fp32_bytes": source_onnx.stat().st_size,
         "int8_bytes": int8_bytes,
@@ -213,16 +268,34 @@ def main() -> None:
         "--output",
         type=Path,
         required=True,
-        help="Destination directory for the quantized ONNX bundle (e.g. .local/shareo/text-artifacts/bge-small-zh-v1.5-int8-dynamic)",
+        help="Destination directory for the quantized ONNX bundle (e.g. .local/shareo/text-artifacts/bge-small-zh-v1.5-int8-mixed)",
     )
     parser.add_argument("--model-name", default=DEFAULT_MODEL_NAME)
+    parser.add_argument(
+        "--preset",
+        choices=tuple(QUANT_PRESETS.keys()),
+        default="mixed",
+        help="Quantization preset: mixed (default, keeps Attention FP32), conservative (MatMul/Gemm only), or full",
+    )
     parser.add_argument("--weight-type", choices=("qint8", "quint8"), default="qint8")
     parser.add_argument("--no-per-channel", action="store_true")
     parser.add_argument(
         "--op-types",
         nargs="+",
         default=None,
-        help="Optional explicit op_types_to_quantize list (default: ORT dynamic default)",
+        help="Optional explicit op_types_to_quantize list (overrides --preset)",
+    )
+    parser.add_argument(
+        "--nodes-to-exclude",
+        nargs="+",
+        default=None,
+        help="Optional exact ONNX node names to keep in FP32",
+    )
+    parser.add_argument(
+        "--exclude-node-patterns",
+        nargs="+",
+        default=None,
+        help="Optional substring patterns matching ONNX node names to keep in FP32 (e.g. layer.3)",
     )
     parser.add_argument("--min-cosine", type=float, default=0.97)
     parser.add_argument("--min-non-empty-cosine", type=float, default=0.985)
@@ -233,9 +306,12 @@ def main() -> None:
         source=args.source,
         output=args.output,
         model_name=args.model_name,
+        preset=args.preset,
         weight_type=args.weight_type,
         per_channel=not args.no_per_channel,
         op_types=args.op_types,
+        nodes_to_exclude=args.nodes_to_exclude,
+        exclude_node_patterns=args.exclude_node_patterns,
         min_cosine=args.min_cosine,
         min_non_empty_cosine=args.min_non_empty_cosine,
         overwrite=args.overwrite,
