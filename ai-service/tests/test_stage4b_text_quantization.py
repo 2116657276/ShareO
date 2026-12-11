@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -11,7 +13,7 @@ import pytest
 
 from app.commands.reconcile_index import build_text_desired_entry, calculate_text_diff
 from app.core.query_cache import QueryEmbeddingCache
-from app.rag.embedding import TextEmbedder
+from app.rag.embedding import TextEmbedder, _verify_text_manifest
 
 
 def _write_fake_bundle(
@@ -161,14 +163,91 @@ def test_query_cache_isolates_fp32_and_int8_revisions(tmp_path, monkeypatch):
     assert v_int8[0] == pytest.approx(-1.0)
 
 
-def test_quantize_text_encoder_mixed_preset_and_node_exclusion():
-    import importlib.util
-
+def _load_quantize_text_encoder():
     script_path = Path(__file__).resolve().parents[2] / "scripts" / "quantize_text_encoder.py"
     spec = importlib.util.spec_from_file_location("quantize_text_encoder", script_path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    return module
+
+
+def test_fp32_preset_packages_verified_bundle_without_quantization(tmp_path, monkeypatch, capsys):
+    monkeypatch.setitem(sys.modules, "onnx", None)
+    monkeypatch.setitem(sys.modules, "onnxruntime.quantization", None)
+    module = _load_quantize_text_encoder()
+    source = _write_fake_bundle(
+        tmp_path / "source",
+        model_filename="model_optimized.onnx",
+        model_bytes=b"original-fp32-payload",
+        with_manifest=False,
+    )
+    (source / "model_optimized.onnx").chmod(0o600)
+    (source / "tokenizer.json").chmod(0o600)
+    output = tmp_path / "bundle"
+    checked_samples = []
+
+    class FakeOnnxTextModel:
+        def __init__(self, *, model_name, artifact_dir, threads):
+            assert model_name == "BAAI/bge-small-zh-v1.5"
+            assert threads == 1
+            staging = Path(artifact_dir)
+            assert staging.parent == output.parent
+            assert not output.exists()
+            self.manifest_revision = _verify_text_manifest(staging)
+
+        def passage_embed(self, texts, batch_size):
+            checked_samples.extend(texts)
+            yield from (np.ones(512, dtype=np.float32) for _ in texts)
+
+    monkeypatch.setattr(module, "OnnxTextModel", FakeOnnxTextModel)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "quantize_text_encoder.py",
+            "--source",
+            str(source),
+            "--output",
+            str(output),
+            "--preset",
+            "fp32",
+        ],
+    )
+    module.main()
+
+    summary = json.loads(capsys.readouterr().out)
+    assert output.stat().st_mode & 0o777 == 0o755
+    for filename in ("model.onnx", "tokenizer.json", "manifest.json"):
+        assert (output / filename).stat().st_mode & 0o777 == 0o644
+    model_bytes = (source / "model_optimized.onnx").read_bytes()
+    tokenizer_bytes = (source / "tokenizer.json").read_bytes()
+    assert (output / "model.onnx").read_bytes() == model_bytes
+    assert (output / "tokenizer.json").read_bytes() == tokenizer_bytes
+    manifest_bytes = (output / "manifest.json").read_bytes()
+    assert json.loads(manifest_bytes) == {
+        "model_name": "BAAI/bge-small-zh-v1.5",
+        "quantization": "fp32",
+        "preset": "fp32",
+        "source_model_file": "model_optimized.onnx",
+        "source_model_sha256": hashlib.sha256(model_bytes).hexdigest(),
+        "files": {
+            "model.onnx": hashlib.sha256(model_bytes).hexdigest(),
+            "tokenizer.json": hashlib.sha256(tokenizer_bytes).hexdigest(),
+        },
+    }
+    assert checked_samples == [text for _, text in module.VERIFICATION_SAMPLES]
+    assert summary["sample_count"] == len(checked_samples)
+    expected_revision = hashlib.sha256(manifest_bytes).hexdigest()
+    assert summary["manifest_revision"] == _verify_text_manifest(output) == expected_revision
+    embedder = TextEmbedder(artifact_dir=str(output), cache_dir="")
+    embedder.verify_artifacts()
+    assert embedder.revision == expected_revision
+    assert not embedder.loaded
+
+
+def test_quantize_text_encoder_mixed_preset_and_node_exclusion():
+    module = _load_quantize_text_encoder()
 
     assert module.QUANT_PRESETS["mixed"] == ["MatMul", "Gemm", "Gather"]
     assert module.QUANT_PRESETS["conservative"] == ["MatMul", "Gemm"]

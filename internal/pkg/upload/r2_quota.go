@@ -14,7 +14,7 @@ import (
 const (
 	r2MaxWrites = 20_000
 	r2MaxReads  = 200_000
-	r2MaxBytes  = 1_000_000_000
+	r2MaxBytes  = 2_000_000_000
 )
 
 var ErrR2Unavailable = errors.New("R2 quota unavailable or exhausted")

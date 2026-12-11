@@ -96,6 +96,42 @@ func TestServeImageSetsHeadersAndSupports304(t *testing.T) {
 	}
 }
 
+func TestServeImageStorageErrors(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want int
+	}{
+		{"missing object", minio.ErrorResponse{Code: "NoSuchKey", StatusCode: 404}, http.StatusNotFound},
+		{"disconnected", errors.New("connection reset by peer"), http.StatusServiceUnavailable},
+		{"timeout", context.DeadlineExceeded, http.StatusServiceUnavailable},
+		{"R2 unavailable", upload.ErrR2Unavailable, http.StatusServiceUnavailable},
+	}
+
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		for _, tc := range tests {
+			t.Run(method+"/"+tc.name, func(t *testing.T) {
+				const objectName = "posts/medium/2026/01/01/storage-errors.webp"
+				h := &UploadHandler{
+					isApprovedImage: func(context.Context, string) (bool, error) { return true, nil },
+					statImage: func(context.Context, string) (*minio.ObjectInfo, error) {
+						return nil, tc.err
+					},
+					getImage: func(context.Context, string) (io.ReadCloser, minio.ObjectInfo, error) {
+						return nil, minio.ObjectInfo{}, tc.err
+					},
+				}
+				req := withWildcardParam(httptest.NewRequest(method, "/api/v1/images/"+objectName, nil), objectName)
+				rec := httptest.NewRecorder()
+				h.ServeImage(rec, req)
+				if rec.Code != tc.want {
+					t.Fatalf("status = %d, want %d", rec.Code, tc.want)
+				}
+			})
+		}
+	}
+}
+
 type countingReader struct {
 	reads atomic.Int32
 }

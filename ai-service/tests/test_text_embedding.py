@@ -1,4 +1,9 @@
+import hashlib
+import json
+from unittest.mock import Mock
+
 import numpy as np
+import pytest
 
 from app.rag.embedding import TextEmbedder
 
@@ -49,10 +54,6 @@ def test_fastembed_wrapper_is_lazy_normalized_and_configured(monkeypatch):
 
 
 def test_onnx_text_bundle_resolution_and_manifest_verification(tmp_path):
-    import hashlib
-    import json
-    import pytest
-
     from app.rag.embedding import _resolve_onnx_text_bundle, _verify_text_manifest
 
     bundle = tmp_path / "fast-bge-small-zh-v1.5"
@@ -93,9 +94,39 @@ def test_onnx_text_bundle_resolution_and_manifest_verification(tmp_path):
         _verify_text_manifest(bundle)
 
 
-def test_onnx_text_model_encode_batch_cls_pools_and_l2_normalizes():
-    import pytest
+def test_text_embedder_verifies_artifacts_without_loading(monkeypatch, tmp_path):
+    loader = Mock(side_effect=AssertionError("preflight must not load ONNX"))
+    monkeypatch.setattr("app.rag.embedding.OnnxTextModel", loader)
+    bundle = tmp_path / "offline"
+    bundle.mkdir()
+    model = bundle / "model.onnx"
+    tokenizer = bundle / "tokenizer.json"
+    model.write_bytes(b"fake-onnx")
+    tokenizer.write_bytes(b"{}")
+    manifest = {
+        "files": {
+            path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in (model, tokenizer)
+        }
+    }
+    (bundle / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    embedder = TextEmbedder(artifact_dir=str(bundle), cache_dir="")
 
+    embedder.verify_artifacts()
+    assert not embedder.loaded
+
+    model.write_bytes(b"tampered")
+    with pytest.raises(ValueError, match="checksum mismatch: model.onnx"):
+        embedder.verify_artifacts()
+
+    tokenizer.unlink()
+    with pytest.raises(FileNotFoundError, match="ONNX bundle not found"):
+        embedder.verify_artifacts()
+
+    TextEmbedder(artifact_dir="", cache_dir=str(bundle)).verify_artifacts()
+    loader.assert_not_called()
+
+
+def test_onnx_text_model_encode_batch_cls_pools_and_l2_normalizes():
     from app.rag.embedding import OnnxTextModel
 
     class FakeEncoding:

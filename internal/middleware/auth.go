@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 
@@ -156,8 +157,14 @@ func AuthRequired() func(http.Handler) http.Handler {
 					return
 				}
 				if isWebRequest(r) {
+					secure := os.Getenv("SHAREO_COOKIE_SECURE")
 					http.SetCookie(w, &http.Cookie{
-						Name: "token", Value: "", Path: "/", MaxAge: -1, HttpOnly: true,
+						Name:     "token",
+						Path:     "/",
+						MaxAge:   -1,
+						HttpOnly: true,
+						Secure:   secure == "true" || secure == "1",
+						SameSite: http.SameSiteLaxMode,
 					})
 					http.Redirect(w, r, "/login", http.StatusFound)
 				} else {

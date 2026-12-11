@@ -2,6 +2,7 @@ package main
 
 import (
 	"html/template"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -26,6 +27,37 @@ func TestNewHTTPServerHasBoundedConnectionResources(t *testing.T) {
 	if srv.MaxHeaderBytes != 1<<20 {
 		t.Fatalf("MaxHeaderBytes = %d, want 1MiB", srv.MaxHeaderBytes)
 	}
+}
+
+func TestRunHealthcheckPortPrecedence(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/healthz" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+	_, port, err := net.SplitHostPort(srv.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("app port wins", func(t *testing.T) {
+		t.Setenv("SHAREO_APP_PORT", " "+port+" ")
+		t.Setenv("SHAREO_SERVER_PORT", "invalid")
+		if err := runHealthcheck(""); err != nil {
+			t.Fatalf("runHealthcheck with SHAREO_APP_PORT: %v", err)
+		}
+	})
+
+	t.Run("falls back to legacy port", func(t *testing.T) {
+		t.Setenv("SHAREO_APP_PORT", " ")
+		t.Setenv("SHAREO_SERVER_PORT", port)
+		if err := runHealthcheck(""); err != nil {
+			t.Fatalf("runHealthcheck with SHAREO_SERVER_PORT: %v", err)
+		}
+	})
 }
 
 func TestRunHealthcheckAndEmbeddedTemplates(t *testing.T) {

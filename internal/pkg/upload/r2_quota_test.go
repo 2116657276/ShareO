@@ -30,6 +30,8 @@ func TestR2QuotaTransport(t *testing.T) {
 		dbError, blocked         bool
 	}{
 		{name: "write", method: "PUT", path: "/shareo/photo", rows: "INSERT 0 1", writes: 1, bytes: 4},
+		{name: "write at byte limit", method: "PUT", path: "/shareo/photo", rows: "INSERT 0 1", writes: 1, bytes: 2_000_000_000},
+		{name: "single write over byte limit", method: "PUT", path: "/shareo/photo", bytes: 2_000_000_001, blocked: true},
 		{name: "read", method: "GET", path: "/shareo/photo", rows: "INSERT 0 1", reads: 1},
 		{name: "list", method: "GET", path: "/shareo/?list-type=2", rows: "INSERT 0 1", writes: 1},
 		{name: "exhausted", method: "HEAD", path: "/shareo/photo", rows: "INSERT 0 0", reads: 1, blocked: true},
@@ -51,13 +53,18 @@ func TestR2QuotaTransport(t *testing.T) {
 					if args[2] != tc.writes || args[3] != tc.reads || args[4] != tc.bytes {
 						t.Fatalf("unexpected charges: %v", args[2:5])
 					}
+					if args[7] != 2_000_000_000 {
+						t.Fatalf("PostgreSQL byte limit = %v, want 2000000000", args[7])
+					}
 					if tc.dbError {
 						return pgconn.CommandTag{}, errors.New("database down")
 					}
 					return pgconn.NewCommandTag(tc.rows), nil
 				}),
 			}
-			req := httptest.NewRequest(tc.method, "https://"+transport.endpoint+tc.path, strings.NewReader(strings.Repeat("x", int(tc.bytes))))
+			req := httptest.NewRequest(tc.method, "https://"+transport.endpoint+tc.path, strings.NewReader("test"))
+			// The transport reserves quota from ContentLength without reading the body.
+			req.ContentLength = tc.bytes
 			_, err := transport.RoundTrip(req)
 			if (tc.blocked && (!errors.Is(err, ErrR2Unavailable) || forwards != 0)) ||
 				(!tc.blocked && (err != nil || forwards != 1)) {

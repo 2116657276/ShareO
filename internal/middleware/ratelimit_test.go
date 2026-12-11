@@ -104,3 +104,75 @@ func TestClientIPUsesRemoteAddr(t *testing.T) {
 		t.Fatalf("ClientIP() = %q, want direct peer 192.0.2.10", got)
 	}
 }
+
+func TestClientIPBehindTrustedProxies(t *testing.T) {
+	if err := SetTrustedProxies([]string{"127.0.0.1", "::1/128", "172.16.0.0/12"}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := SetTrustedProxies(nil); err != nil {
+			t.Error(err)
+		}
+	})
+
+	tests := []struct {
+		name    string
+		peer    string
+		xff     []string
+		xRealIP string
+		want    string
+	}{
+		{
+			name: "spoofed prefix",
+			peer: "127.0.0.1:1234",
+			xff:  []string{"1.1.1.1, 203.0.113.5"},
+			want: "203.0.113.5",
+		},
+		{
+			name: "multiple trusted hops across header lines",
+			peer: "[::1]:1234",
+			xff:  []string{"1.1.1.1, 2001:db8::5, 127.0.0.1", "172.16.0.2, ::ffff:172.16.0.3"},
+			want: "2001:db8::5",
+		},
+		{
+			name:    "missing XFF falls back to X-Real-IP",
+			peer:    "127.0.0.1:1234",
+			xRealIP: "203.0.113.6",
+			want:    "203.0.113.6",
+		},
+		{
+			name:    "no valid untrusted XFF falls back to X-Real-IP",
+			peer:    "172.16.0.2:1234",
+			xff:     []string{"unknown, 127.0.0.1"},
+			xRealIP: "203.0.113.6",
+			want:    "203.0.113.6",
+		},
+		{
+			name:    "invalid forwarded IPs fall back to peer",
+			peer:    "127.0.0.1:1234",
+			xff:     []string{"unknown, 127.0.0.1"},
+			xRealIP: "invalid",
+			want:    "127.0.0.1",
+		},
+		{
+			name:    "untrusted peer ignores headers",
+			peer:    "192.0.2.10:1234",
+			xff:     []string{"203.0.113.5"},
+			xRealIP: "203.0.113.6",
+			want:    "192.0.2.10",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/api/v1/test", nil)
+			req.RemoteAddr = tc.peer
+			for _, value := range tc.xff {
+				req.Header.Add("X-Forwarded-For", value)
+			}
+			req.Header.Set("X-Real-IP", tc.xRealIP)
+			if got := rateLimitIdentity(req); got != "ip:"+tc.want {
+				t.Fatalf("rateLimitIdentity() = %q, want ip:%s", got, tc.want)
+			}
+		})
+	}
+}

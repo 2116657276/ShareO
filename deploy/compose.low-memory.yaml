@@ -3,17 +3,17 @@ services:
     command:
       - postgres
       - -c
-      - shared_buffers=96MB
+      - shared_buffers=${SHAREO_PG_SHARED_BUFFERS:-128MB}
       - -c
-      - effective_cache_size=256MB
+      - effective_cache_size=${SHAREO_PG_EFFECTIVE_CACHE_SIZE:-512MB}
       - -c
-      - work_mem=2MB
+      - work_mem=${SHAREO_PG_WORK_MEM:-4MB}
       - -c
-      - maintenance_work_mem=32MB
+      - maintenance_work_mem=${SHAREO_PG_MAINTENANCE_WORK_MEM:-64MB}
       - -c
-      - max_connections=25
+      - max_connections=${SHAREO_PG_MAX_CONNECTIONS:-35}
       - -c
-      - max_wal_size=256MB
+      - max_wal_size=${SHAREO_PG_MAX_WAL_SIZE:-384MB}
       - -c
       - min_wal_size=64MB
       - -c
@@ -30,7 +30,7 @@ services:
       - --dir
       - /data
       - --maxmemory
-      - 48mb
+      - ${SHAREO_REDIS_MAXMEMORY:-128mb}
       - --maxmemory-policy
       - volatile-lru
       - --aof-use-rdb-preamble
@@ -43,10 +43,10 @@ services:
       - "yes"
   app:
     environment:
-      GOMEMLIMIT: ${SHAREO_GOMEMLIMIT:-112MiB}
+      GOMEMLIMIT: ${SHAREO_GOMEMLIMIT:-256MiB}
       SHAREO_IMAGE_SEARCH_SCORE_THRESHOLD: ${SHAREO_IMAGE_SEARCH_SCORE_THRESHOLD:-0.48}
-      SHAREO_DB_MAX_OPEN_CONNS: ${SHAREO_DB_MAX_OPEN_CONNS:-10}
-      SHAREO_REDIS_POOL_SIZE: ${SHAREO_REDIS_POOL_SIZE:-8}
+      SHAREO_DB_MAX_OPEN_CONNS: ${SHAREO_DB_MAX_OPEN_CONNS:-16}
+      SHAREO_REDIS_POOL_SIZE: ${SHAREO_REDIS_POOL_SIZE:-12}
       SHAREO_LOG_LEVEL: ${SHAREO_LOG_LEVEL:-info}
       SHAREO_DISABLE_ACCESS_LOG: ${SHAREO_DISABLE_ACCESS_LOG:-true}
   ai-service:
@@ -58,7 +58,7 @@ services:
       SHAREO_AI_EMBEDDING_WARMUP: "false"
       SHAREO_AI_EMBEDDING_BATCH_SIZE: "1"
       SHAREO_AI_EMBEDDING_CONCURRENCY: "1"
-      SHAREO_AI_IMAGE_TOWER_IDLE_UNLOAD_SECONDS: ${SHAREO_AI_IMAGE_TOWER_IDLE_UNLOAD_SECONDS:-120}
+      SHAREO_AI_IMAGE_TOWER_IDLE_UNLOAD_SECONDS: ${SHAREO_AI_IMAGE_TOWER_IDLE_UNLOAD_SECONDS:-300}
       OMP_NUM_THREADS: "1"
       OPENBLAS_NUM_THREADS: "1"
       MKL_NUM_THREADS: "1"

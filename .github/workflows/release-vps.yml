@@ -3,8 +3,14 @@ name: ShareO VPS release
 on:
   workflow_dispatch:
     inputs:
-      rn50_manifest_sha256:
-        description: SHA-256 of the RN50 bundle manifest.json
+      image_backend:
+        description: Image encoder backend for the release
+        type: choice
+        options: [vit-int8-onnx, rn50-onnx]
+        default: vit-int8-onnx
+        required: true
+      image_manifest_sha256:
+        description: SHA-256 of the selected image bundle manifest.json
         required: true
         type: string
       bge_manifest_sha256:
@@ -28,19 +34,29 @@ jobs:
       - name: Validate release inputs
         shell: bash
         env:
-          RN50_SHA: ${{ inputs.rn50_manifest_sha256 }}
+          IMAGE_BACKEND: ${{ inputs.image_backend }}
+          IMAGE_SHA: ${{ inputs.image_manifest_sha256 }}
           BGE_SHA: ${{ inputs.bge_manifest_sha256 }}
         run: |
           if [[ "$GITHUB_REF" != refs/heads/low-mem ]]; then
             echo "Select the low-mem branch for a VPS release." >&2
             exit 1
           fi
-          if [[ ! "$RN50_SHA" =~ ^[a-f0-9]{64}$ || ! "$BGE_SHA" =~ ^[a-f0-9]{64}$ ]]; then
+          case "$IMAGE_BACKEND" in
+            vit-int8-onnx) IMAGE_SCORE_THRESHOLD=0.39 ;;
+            rn50-onnx) IMAGE_SCORE_THRESHOLD=0.48 ;;
+            *) echo "Select vit-int8-onnx or rn50-onnx for the image backend." >&2; exit 1 ;;
+          esac
+          if [[ ! "$IMAGE_SHA" =~ ^[a-f0-9]{64}$ || ! "$BGE_SHA" =~ ^[a-f0-9]{64}$ ]]; then
             echo "Supply both model manifest hashes as lowercase SHA-256." >&2
             exit 1
           fi
           repository_name=$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')
-          printf 'IMAGE_PREFIX=ghcr.io/%s\n' "$repository_name" >> "$GITHUB_ENV"
+          {
+            printf 'IMAGE_PREFIX=ghcr.io/%s\n' "$repository_name"
+            printf 'IMAGE_BACKEND=%s\n' "$IMAGE_BACKEND"
+            printf 'IMAGE_SCORE_THRESHOLD=%s\n' "$IMAGE_SCORE_THRESHOLD"
+          } >> "$GITHUB_ENV"
 
       - uses: actions/checkout@v4
         with:
@@ -111,7 +127,7 @@ jobs:
           INIT_IMAGE: ${{ env.IMAGE_PREFIX }}-postgres-init@${{ steps.init.outputs.digest }}
           POSTGRES_IMAGE: ${{ steps.dependencies.outputs.postgres }}
           REDIS_IMAGE: ${{ steps.dependencies.outputs.redis }}
-          RN50_SHA: ${{ inputs.rn50_manifest_sha256 }}
+          IMAGE_SHA: ${{ inputs.image_manifest_sha256 }}
           BGE_SHA: ${{ inputs.bge_manifest_sha256 }}
         run: |
           for image in "$APP_IMAGE" "$AI_IMAGE" "$INIT_IMAGE" "$POSTGRES_IMAGE" "$REDIS_IMAGE"; do
@@ -131,10 +147,17 @@ jobs:
             app:
               image: "$APP_IMAGE"
               build: !reset null
+              environment:
+                SHAREO_IMAGE_SEARCH_SCORE_THRESHOLD: "$IMAGE_SCORE_THRESHOLD"
+                SHAREO_SERVER_MODE: \${SHAREO_SERVER_MODE:-release}
+                SHAREO_COOKIE_SECURE: \${SHAREO_COOKIE_SECURE:-true}
+                SHAREO_TRUSTED_ORIGINS: \${SHAREO_TRUSTED_ORIGINS:?set SHAREO_TRUSTED_ORIGINS to the public origin, e.g. https://example.com}
+                SHAREO_TRUSTED_PROXIES: \${SHAREO_TRUSTED_PROXIES:-127.0.0.1/32,::1/128,172.16.0.0/12}
             ai-service:
               image: "$AI_IMAGE"
               build: !reset null
               environment:
+                SHAREO_AI_IMAGE_BACKEND: "$IMAGE_BACKEND"
                 SHAREO_AI_TEXT_ARTIFACT_DIR: /text-artifacts
               volumes:
                 - type: bind
@@ -149,8 +172,16 @@ jobs:
           jq -n \
             --arg commit "$GITHUB_SHA" --arg app "$APP_IMAGE" --arg ai "$AI_IMAGE" \
             --arg init "$INIT_IMAGE" --arg postgres "$POSTGRES_IMAGE" --arg redis "$REDIS_IMAGE" \
-            --arg rn50 "$RN50_SHA" --arg bge "$BGE_SHA" \
-            '{commit:$commit,platform:"linux/amd64",images:{app:$app,ai:$ai,postgres_init:$init,postgres:$postgres,redis:$redis},model_manifest_sha256:{rn50:$rn50,bge:$bge}}' \
+            --arg image_sha "$IMAGE_SHA" --arg bge "$BGE_SHA" \
+            --arg image_backend "$IMAGE_BACKEND" --argjson image_score_threshold "$IMAGE_SCORE_THRESHOLD" \
+            '{
+              commit: $commit,
+              platform: "linux/amd64",
+              images: {app: $app, ai: $ai, postgres_init: $init, postgres: $postgres, redis: $redis},
+              image_backend: $image_backend,
+              image_score_threshold: $image_score_threshold,
+              model_manifest_sha256: {image: $image_sha, bge: $bge}
+            }' \
             > release/release.json
 
       - uses: actions/upload-artifact@v4

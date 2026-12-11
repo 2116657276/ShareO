@@ -131,7 +131,7 @@ Go、AI 和 MinIO 镜像的运行身份为 UID/GID `10001:10001`，运行日志�
 ## 低内存 VPS 部署
 
 > 分阶段性能与激进资源优化计划（方案 A+）见 [低内存与性能深度优化设计](../design/low-memory-optimization.md) 与 [ADR-010](../adr/ADR-010-low-memory-performance-architecture.md)。当前 **Stage 0–4 与 Stage 5.1 真实 LLM 评测已完成**：
-> - `deploy/compose.low-memory.yaml` 默认启用 PG 低内存/低 WAL（`shared_buffers=96MB`、`max_connections=25`、`max_wal_size=256MB`、`wal_compression=lz4`）、Redis 48 MB `volatile-lru` 与 AOF 重写、连接池/日志环境变量（`SHAREO_DB_MAX_OPEN_CONNS=10`、`SHAREO_REDIS_POOL_SIZE=8`、`SHAREO_LOG_LEVEL=info`、`SHAREO_DISABLE_ACCESS_LOG=true`）与 AI 图像塔空闲卸载（`SHAREO_AI_IMAGE_TOWER_IDLE_UNLOAD_SECONDS=120`），全部容器统一启用 `json-file` 日志轮转（`10m × 3`）。
+> - `deploy/compose.low-memory.yaml` 默认使用平衡配置。PostgreSQL 使用 `shared_buffers=128MB`、`effective_cache_size=512MB`、`work_mem=4MB`、`maintenance_work_mem=64MB`、`max_connections=35`、`max_wal_size=384MB` 和 `wal_compression=lz4`。Redis 使用 `--maxmemory 128mb`、`volatile-lru` 和 AOF 重写。Go 应用使用 `GOMEMLIMIT=256MiB`、`SHAREO_DB_MAX_OPEN_CONNS=16`、`SHAREO_REDIS_POOL_SIZE=12`、`SHAREO_LOG_LEVEL=info` 和 `SHAREO_DISABLE_ACCESS_LOG=true`。AI 图像塔空闲卸载时间为 `SHAREO_AI_IMAGE_TOWER_IDLE_UNLOAD_SECONDS=300`。全部容器统一启用 `json-file` 日志轮转（`10m × 3`）。
 > - 对象清理改由 `upload_cleanup_tasks` 持久重试；Redis Streams 由后台执行消费组安全 `XTRIM MINID` 裁剪；会话未读计数、Bot outbox 终态索引与 `halfvec` HNSW 表达索引由 `009`–`011` 维护（`002`/`005` 已在检测到 `*_halfvec` 索引存在时跳过旧全精度 HNSW 重建，重复执行 `scripts/bootstrap_postgres.sh` 幂等安全）。
 > - 文本编码器按 Stage 5.1 真实 LLM 评测裁定**维持 FP32 `bge-small-zh-v1.5` 默认**；如需在极端内存受限环境试验混合精度动态 INT8 离线包，可在宿主机 `export` 环境执行 `scripts/quantize_text_encoder.py`（默认 `--preset mixed` 保留 `Attention` 为 FP32，亦支持 `conservative`/`full` 与 `--exclude-node-patterns`）并通过 `SHAREO_AI_TEXT_ARTIFACT_DIR` 挂载。
 > - Go 运行镜像已切换为内嵌静态资源的 `FROM scratch`（内置 `-healthcheck` 与可写 `/tmp`）；多实例水平扩展时须显式配置 `SHAREO_MULTI_NODE_PRESENCE=true`。
@@ -195,7 +195,7 @@ shareo_r2 up --detach --build --wait
 服务清单应包含 Go、AI、Redis、PostgreSQL 和初始化服务。通过 ShareO 上传并审核合成图片，
 验证原图、缩略图和搜图索引。使用 `shareo_r2 stop` 暂停试跑。
 ShareO 将 R2 请求和上传字节记在 PostgreSQL 中。每个端点和桶累计最多
-20,000 次 A 类请求、200,000 次 B 类请求、1 GB 上传数据，并限制同时打开的 R2 连接数。
+20,000 次 A 类请求、200,000 次 B 类请求、2 GB 上传数据，并限制同时打开的 R2 连接数。
 额度跨重启保留，达到上限或计数不可用时拒绝访问，删除与中止分片上传仍可用于清理。
 保留该数据库及计数表，同一个桶只交给一个 ShareO 数据库控制。控制台、其他客户端和
 其他桶产生的用量须另行核对。

@@ -116,7 +116,11 @@ func ProcessAndUploadContext(ctx context.Context, reader io.Reader, size int64, 
 		mediumBuf []byte
 		thumbBuf  []byte
 	)
-	if srcImg, decErr := decodeImage(rs, contentType); decErr == nil && srcImg != nil {
+	srcImg, decErr := decodeImage(rs, contentType)
+	if decErr != nil {
+		return nil, fmt.Errorf("%w: 图片内容损坏或无法解码", ErrInvalidImage)
+	}
+	if srcImg != nil {
 		bounds := srcImg.Bounds()
 		w, h := bounds.Dx(), bounds.Dy()
 

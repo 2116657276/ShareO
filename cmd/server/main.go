@@ -100,7 +100,10 @@ func runUploadArtifactCleanup(ctx context.Context, cleaner uploadArtifactCleaner
 
 func runHealthcheck(targetURL string) error {
 	if targetURL == "" {
-		port := strings.TrimSpace(os.Getenv("SHAREO_SERVER_PORT"))
+		port := strings.TrimSpace(os.Getenv("SHAREO_APP_PORT"))
+		if port == "" {
+			port = strings.TrimSpace(os.Getenv("SHAREO_SERVER_PORT"))
+		}
 		if port == "" {
 			port = "8080"
 		}
@@ -158,6 +161,9 @@ func main() {
 	cfg, err := config.Load(configPath)
 	if err != nil {
 		log.Fatalf("Failed to load config: %v", err)
+	}
+	if err := middleware.SetTrustedProxies(cfg.Server.TrustedProxies); err != nil {
+		log.Fatalf("Failed to configure trusted proxies: %v", err)
 	}
 
 	logLevel := slog.LevelInfo

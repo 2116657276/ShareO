@@ -3,6 +3,7 @@ package upload
 import (
 	"bytes"
 	"context"
+	"errors"
 	"image"
 	"image/color"
 	"image/jpeg"
@@ -209,6 +210,24 @@ func TestExtensionForContentType(t *testing.T) {
 		if got := extensionForContentType(contentType); got != want {
 			t.Fatalf("extensionForContentType(%q) = %q, want %q", contentType, got, want)
 		}
+	}
+}
+
+func TestProcessAndUploadRejectsTruncatedPNG(t *testing.T) {
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, image.NewRGBA(image.Rect(0, 0, 10, 10))); err != nil {
+		t.Fatalf("encode PNG: %v", err)
+	}
+	// A PNG's final IEND chunk is 12 bytes. Removing it keeps the header valid.
+	truncated := buf.Bytes()[:buf.Len()-12]
+	if _, err := decodeImageConfig(bytes.NewReader(truncated), "image/png"); err != nil {
+		t.Fatalf("expected a valid PNG header: %v", err)
+	}
+
+	result, err := ProcessAndUploadContext(context.Background(), bytes.NewReader(truncated),
+		int64(len(truncated)), "image/png", "truncated.png")
+	if result != nil || !errors.Is(err, ErrInvalidImage) {
+		t.Fatalf("ProcessAndUploadContext() = (%v, %v), want nil and ErrInvalidImage", result, err)
 	}
 }
 

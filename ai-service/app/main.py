@@ -145,6 +145,8 @@ async def lifespan(app: FastAPI):
     agent_tool_runtime.scheduler = inference_scheduler
     if settings.image_backend != "torch":
         await asyncio.to_thread(embedder.verify_artifacts)
+    if settings.text_artifact_dir:
+        await asyncio.to_thread(text_embedder.verify_artifacts)
     try:
         await vector_database.open()
     except Exception as exc:
@@ -209,10 +211,10 @@ async def lifespan(app: FastAPI):
         task.cancel()
     if warmup_tasks:
         await asyncio.gather(*warmup_tasks, return_exceptions=True)
-    await llm_provider.close()
-    await agent_tool_runtime.http.aclose()
     await runtime.stop()
     await app.state.inference_scheduler.drain()
+    await llm_provider.close()
+    await agent_tool_runtime.http.aclose()
     await vector_database.close()
     logger.info("ai-service shutting down")
 

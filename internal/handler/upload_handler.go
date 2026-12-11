@@ -180,6 +180,15 @@ func (h *UploadHandler) UploadImage(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func writeImageStorageError(w http.ResponseWriter, method, objectName string, err error) {
+	if upload.IsObjectNotFound(err) {
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	slog.Warn("image storage lookup failed", "method", method, "object_name", objectName, "err", err)
+	w.WriteHeader(http.StatusServiceUnavailable)
+}
+
 func (h *UploadHandler) ServeImage(w http.ResponseWriter, r *http.Request) {
 	objectName := strings.TrimPrefix(chi.URLParam(r, "*"), "/")
 	if !validImageObjectName(objectName) {
@@ -237,12 +246,8 @@ func (h *UploadHandler) ServeImage(w http.ResponseWriter, r *http.Request) {
 			statFn = upload.StatImage
 		}
 		info, err := statFn(r.Context(), objectName)
-		if errors.Is(err, upload.ErrR2Unavailable) {
-			w.WriteHeader(http.StatusServiceUnavailable)
-			return
-		}
 		if err != nil {
-			w.WriteHeader(http.StatusNotFound)
+			writeImageStorageError(w, r.Method, objectName, err)
 			return
 		}
 		etag := formatETag(info.ETag)
@@ -270,12 +275,8 @@ func (h *UploadHandler) ServeImage(w http.ResponseWriter, r *http.Request) {
 		getFn = upload.GetImage
 	}
 	obj, info, err := getFn(r.Context(), objectName)
-	if errors.Is(err, upload.ErrR2Unavailable) {
-		w.WriteHeader(http.StatusServiceUnavailable)
-		return
-	}
 	if err != nil {
-		w.WriteHeader(http.StatusNotFound)
+		writeImageStorageError(w, r.Method, objectName, err)
 		return
 	}
 	defer obj.Close()

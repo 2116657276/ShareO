@@ -317,6 +317,15 @@ class TextEmbedder:
             raise ValueError("embedding vector has zero norm")
         return (values / norm).tolist()
 
+    def verify_artifacts(self) -> None:
+        """Verify the configured offline bundle without loading the model."""
+        if not self.artifact_dir:
+            return
+        root, _, _ = _resolve_onnx_text_bundle(
+            artifact_dir=self.artifact_dir, cache_dir=None, model_name=self.model_name
+        )
+        _verify_text_manifest(root)
+
     def warmup(self) -> None:
         self._load()
 
