@@ -1,6 +1,6 @@
 # ShareO 低内存与性能深度优化设计（方案 A+）
 
-> 关联决策：[ADR-010](../adr/ADR-010-low-memory-performance-architecture.md) · 基线分支：`deploy/vps-low-memory`（`991f1ae`）· 更新日期：2026-12-11
+> 关联决策：[ADR-010](../adr/ADR-010-low-memory-performance-architecture.md) · 当前分支：`low-mem`（原基线 `991f1ae`）· 更新日期：2026-12-11
 > 当前状态：**Stage 1–4 工程改造、三套 GitHub CI、Stage 5.1 真实在线 LLM 四套评测（含 `bge-small-zh-v1.5` FP32 vs 动态 INT8 单因子对照）与 Stage 5.2 核心压测/剖析/并发 Bot/故障注入实测均已完成**；正式决策**维持 BGE FP32 默认**。剩余收口项为 `sqlc` 零 diff、浏览器冒烟与正确 `0.39` 阈值配对下的正式三轮 `make final-evidence` 归档（见 [第五节](#五stage-5-实测结论与下一步计划)）。
 > 所有性能、内存与磁盘收益均以同硬件、同配额实测对照为准；历史 `final-freeze` 证据仍作为原版基线归档，不混用口径。
 
@@ -159,5 +159,5 @@
 3. **剩余收口与正式归档（待执行）**：
    - 在具备 `sqlc` 的环境核验 `sqlc generate` 零 diff（本机未安装 `sqlc`）；
    - 如获取 pinned `clip_cn_rn50.pt`，按需补跑 `rn50-onnx` 动态轴导出与对比；
-   - 已将 `.github/workflows/release-vps.yml` 与 `deploy/Dockerfile.postgres-init` 纳入提交（注意 `release-vps.yml` 当前分支守卫为 `refs/heads/low-mem`）；
+   - 已将 `.github/workflows/release-vps.yml` 与 `deploy/Dockerfile.postgres-init` 纳入提交，本地分支已统一重命名为 `low-mem`（与 `release-vps.yml` 中 `refs/heads/low-mem` 守卫对齐）；
    - 在干净提交上按 `SHAREO_IMAGE_BACKEND=vit-int8-onnx` + `SHAREO_IMAGE_SEARCH_SCORE_THRESHOLD=0.39` 补齐三轮复评，通过 `make final-evidence` 归档脱敏证据并更新 [评测记录](../eval/experiments.md)。

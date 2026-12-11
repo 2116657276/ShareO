@@ -61,7 +61,7 @@ Agent 记录来源命中率、完整来源覆盖率、引用 precision、必需/
 
 ## 低内存栈真实 LLM 复评进展（Stage 5.1 已完成，待三轮归档）
 
-低内存分支（`deploy/vps-low-memory`）已于 2026-12-10 在低内存栈（`vit-int8-dynamic` + `halfvec` 表达 HNSW 索引与原精度重排 + `120s` 视觉塔空闲卸载）上使用真实在线 LLM（`deepseek-v4-flash`）完成 Stage 5.1 单轮四套评测与 BGE 单因子对照：
+低内存分支（`low-mem`）已于 2026-12-10 在低内存栈（`vit-int8-dynamic` + `halfvec` 表达 HNSW 索引与原精度重排 + `120s` 视觉塔空闲卸载）上使用真实在线 LLM（`deepseek-v4-flash`）完成 Stage 5.1 单轮四套评测与 BGE 单因子对照：
 
 1. **四套评测结果（FP32 默认）**：搜图 38 条在配对阈值 `SHAREO_IMAGE_SEARCH_SCORE_THRESHOLD=0.39` 下全项 PASS（Recall@5 `0.9444` / Recall@10 `1.0000` / MRR `0.9667` / no-match `1.0000`）；搜贴 32 条 Hybrid 全项 PASS（Recall@5 `0.8906` / MRR `0.9688`）；RAG v2 30 条机器门禁全绿且两轮 AI Judge `avg=5.0 / min=5 / 0 fallback`；Agent v2 36 条机器门禁 `13/13` 全绿，6 条（2 条多源漏召回 + 4 条注入确定性硬拒答）按规范进入人工复核；
 2. **BGE FP32 vs 动态 INT8 裁定**：同环境对照显示动态 INT8 在 RAG 上出现真实漏召回（完整来源覆盖率 `1.0000 → 0.9333`，两轮 Judge `5.0/5 → 4.6667/min 2`）且 Agent 引用精度下降（`0.8750 → 0.8194`），**正式维持 FP32 为低内存默认**；

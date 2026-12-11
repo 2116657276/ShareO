@@ -5,7 +5,7 @@
 
 ## 背景
 
-`deploy/vps-low-memory` 分支（基线 `991f1ae`）已将搜图后端切换为 `rn50-onnx`，并支持通过私有 Cloudflare R2 移除本地 MinIO 容器。但源码审计与已有压测证据表明，整栈仍存在显著的性能墙与资源浪费：
+`low-mem` 分支（原 `deploy/vps-low-memory`，基线 `991f1ae`）已将搜图后端切换为 `rn50-onnx`，并支持通过私有 Cloudflare R2 移除本地 MinIO 容器。但源码审计与已有压测证据表明，整栈仍存在显著的性能墙与资源浪费：
 
 - **性能墙**：20 VU 核心会话压测在 `1,244 RPS` 时 PostgreSQL 2 vCPU 节流达 `94.5%`；卸掉数据库压力后，Go 侧每请求 60–80 KB JSON 序列化 + 标准库 Level-6 Gzip、`/api/v1/images/*` 残留 `NoCache` 头与 `.webp` 实时 Gzip、图片读取双倍 `HEAD+GET`、ONNX 文本塔固定 52 token padding、以及 Bot 串行 `batch=1` 消费会依次成为瓶颈。
 - **正确性与长周期容量隐患**：正文切块器在“早句界 + 长尾”输入下会重复命中已消费句界并生成大量退化 chunk；正文对账缺少内容/版本指纹；上传限流晚于 `FormFile` 且过期清理先删记录再删对象导致孤儿泄露；Redis Streams 与容器日志缺乏安全裁剪和轮转上限。
