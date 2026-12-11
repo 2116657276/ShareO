@@ -1,0 +1,160 @@
+name: ShareO VPS release
+
+on:
+  workflow_dispatch:
+    inputs:
+      rn50_manifest_sha256:
+        description: SHA-256 of the RN50 bundle manifest.json
+        required: true
+        type: string
+      bge_manifest_sha256:
+        description: SHA-256 of the BGE bundle manifest.json
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: shareo-vps-release-${{ github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Validate release inputs
+        shell: bash
+        env:
+          RN50_SHA: ${{ inputs.rn50_manifest_sha256 }}
+          BGE_SHA: ${{ inputs.bge_manifest_sha256 }}
+        run: |
+          if [[ "$GITHUB_REF" != refs/heads/low-mem ]]; then
+            echo "Select the low-mem branch for a VPS release." >&2
+            exit 1
+          fi
+          if [[ ! "$RN50_SHA" =~ ^[a-f0-9]{64}$ || ! "$BGE_SHA" =~ ^[a-f0-9]{64}$ ]]; then
+            echo "Supply both model manifest hashes as lowercase SHA-256." >&2
+            exit 1
+          fi
+          repository_name=$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')
+          printf 'IMAGE_PREFIX=ghcr.io/%s\n' "$repository_name" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Resolve runtime dependency digests
+        id: dependencies
+        shell: bash
+        run: |
+          for dependency in 'postgres pgvector/pgvector:pg17' 'redis redis:7-alpine'; do
+            read -r name image <<< "$dependency"
+            digest=$(docker buildx imagetools inspect "$image" | awk '$1 == "Digest:" && !found { print $2; found = 1 }')
+            [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+            printf '%s=%s@%s\n' "$name" "$image" "$digest" >> "$GITHUB_OUTPUT"
+          done
+
+      - name: Build and publish Go image
+        id: app
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          tags: ${{ env.IMAGE_PREFIX }}-app:${{ github.sha }}
+          labels: org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+          cache-from: type=gha,scope=shareo-app-amd64
+          cache-to: type=gha,scope=shareo-app-amd64,mode=max
+
+      - name: Build and publish AI image
+        id: ai
+        uses: docker/build-push-action@v6
+        with:
+          context: ai-service
+          platforms: linux/amd64
+          push: true
+          tags: ${{ env.IMAGE_PREFIX }}-ai:${{ github.sha }}
+          labels: org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+          cache-from: type=gha,scope=shareo-ai-amd64
+          cache-to: type=gha,scope=shareo-ai-amd64,mode=max
+
+      - name: Build and publish migration image
+        id: init
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/Dockerfile.postgres-init
+          platforms: linux/amd64
+          push: true
+          build-args: POSTGRES_IMAGE=${{ steps.dependencies.outputs.postgres }}
+          tags: ${{ env.IMAGE_PREFIX }}-postgres-init:${{ github.sha }}
+          labels: org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+          cache-from: type=gha,scope=shareo-init-amd64
+          cache-to: type=gha,scope=shareo-init-amd64,mode=max
+
+      - name: Assemble deployment bundle
+        shell: bash
+        env:
+          APP_IMAGE: ${{ env.IMAGE_PREFIX }}-app@${{ steps.app.outputs.digest }}
+          AI_IMAGE: ${{ env.IMAGE_PREFIX }}-ai@${{ steps.ai.outputs.digest }}
+          INIT_IMAGE: ${{ env.IMAGE_PREFIX }}-postgres-init@${{ steps.init.outputs.digest }}
+          POSTGRES_IMAGE: ${{ steps.dependencies.outputs.postgres }}
+          REDIS_IMAGE: ${{ steps.dependencies.outputs.redis }}
+          RN50_SHA: ${{ inputs.rn50_manifest_sha256 }}
+          BGE_SHA: ${{ inputs.bge_manifest_sha256 }}
+        run: |
+          for image in "$APP_IMAGE" "$AI_IMAGE" "$INIT_IMAGE" "$POSTGRES_IMAGE" "$REDIS_IMAGE"; do
+            [[ "$image" =~ @sha256:[a-f0-9]{64}$ ]]
+          done
+          mkdir release
+          cp deploy/compose.{orbstack,low-memory,r2}.yaml release/
+          cat > release/compose.release.yaml <<YAML
+          services:
+            postgres:
+              image: "$POSTGRES_IMAGE"
+            postgres-init:
+              image: "$INIT_IMAGE"
+              volumes: !reset []
+            redis:
+              image: "$REDIS_IMAGE"
+            app:
+              image: "$APP_IMAGE"
+              build: !reset null
+            ai-service:
+              image: "$AI_IMAGE"
+              build: !reset null
+              environment:
+                SHAREO_AI_TEXT_ARTIFACT_DIR: /text-artifacts
+              volumes:
+                - type: bind
+                  source: \${SHAREO_TEXT_ARTIFACTS:?set SHAREO_TEXT_ARTIFACTS to the BGE bundle directory}
+                  target: /text-artifacts
+                  read_only: true
+                  bind:
+                    create_host_path: false
+            ai-warmup: !reset null
+            llm-fixture: !reset null
+          YAML
+          jq -n \
+            --arg commit "$GITHUB_SHA" --arg app "$APP_IMAGE" --arg ai "$AI_IMAGE" \
+            --arg init "$INIT_IMAGE" --arg postgres "$POSTGRES_IMAGE" --arg redis "$REDIS_IMAGE" \
+            --arg rn50 "$RN50_SHA" --arg bge "$BGE_SHA" \
+            '{commit:$commit,platform:"linux/amd64",images:{app:$app,ai:$ai,postgres_init:$init,postgres:$postgres,redis:$redis},model_manifest_sha256:{rn50:$rn50,bge:$bge}}' \
+            > release/release.json
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shareo-vps-${{ github.sha }}
+          path: release/
+          if-no-files-found: error
