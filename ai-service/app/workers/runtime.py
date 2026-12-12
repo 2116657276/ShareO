@@ -11,6 +11,7 @@ from redis.asyncio import Redis
 
 from app.config import settings
 from app.core.embedding import ImageEmbedder
+from app.core.scheduler import FairInferenceScheduler
 from app.core.vectorstore import ImageVectorStore
 from app.rag.embedding import TextEmbedder
 from app.rag.indexer import TextIndexer
@@ -43,6 +44,7 @@ class WorkerRuntime:
         redis: Redis | None = None,
         http_client: httpx.AsyncClient | None = None,
         consumer_factory: Callable[..., StreamConsumer] = StreamConsumer,
+        inference_scheduler: FairInferenceScheduler | None = None,
     ) -> None:
         self.redis = redis or Redis.from_url(
             settings.redis_url,
@@ -52,12 +54,19 @@ class WorkerRuntime:
         self.http = http_client or httpx.AsyncClient(timeout=10.0)
         self.vector_store = vector_store
         self.text_vector_store = text_vector_store
+        self.inference_scheduler = inference_scheduler
         text_indexer = (
-            TextIndexer(text_embedder, text_vector_store)
+            TextIndexer(text_embedder, text_vector_store, scheduler=inference_scheduler)
             if text_embedder is not None and text_vector_store is not None
             else None
         )
-        self.indexer = ImageIndexer(self.http, embedder, vector_store, text_indexer)
+        self.indexer = ImageIndexer(
+            self.http,
+            embedder,
+            vector_store,
+            text_indexer,
+            scheduler=inference_scheduler,
+        )
         self.bot_handler = BotTaskHandler(self.http, rag_pipeline, agent_runner=agent_runner)
         consumer_name = f"{socket.gethostname()}-{os.getpid()}"
         bot_heartbeat_interval_ms = max(
@@ -77,6 +86,10 @@ class WorkerRuntime:
                 dead_letter_handler=self.bot_handler.fallback,
                 batch_size=1,
                 ownership_heartbeat_ms=bot_heartbeat_interval_ms,
+                max_concurrency=settings.bot_concurrency,
+                partition_key="conversation_id",
+                max_inflight_per_partition=settings.bot_max_inflight_per_conversation,
+                drain_timeout_seconds=settings.bot_drain_timeout_seconds,
             ),
         ]
         self.handlers = {
@@ -100,9 +113,13 @@ class WorkerRuntime:
     async def stop(self) -> None:
         for consumer in self.consumers:
             consumer.stop()
-        for task in self.tasks:
-            task.cancel()
         if self.tasks:
+            _, pending = await asyncio.wait(
+                self.tasks,
+                timeout=max(0.5, settings.bot_drain_timeout_seconds + 2.0),
+            )
+            for task in pending:
+                task.cancel()
             await asyncio.gather(*self.tasks, return_exceptions=True)
         self.tasks.clear()
         await self.http.aclose()

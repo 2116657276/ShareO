@@ -19,9 +19,9 @@
 | 中文语义搜图 | `/search/images`、`/api/v1/search/images` | MinIO、Chinese-CLIP、PostgreSQL pgvector | 已实现工程闭环与统一工作台；Go 使用校准置信度阈值 `0.39` 过滤低置信度结果 | 当前 47 条帖子语料、38 条搜图评测；Recall@5 `0.9222`、no-match `1.0`；AI/pgvector 故障受控 503 |
 | 关注动态 | `/following`、`/api/v1/feed/following` | PostgreSQL、现有 follows 与 Feed | 完整关注用户名单独显示；关注对象没有帖子时仍显示用户资料，动态使用同一帖子流 | 关注动态接口、可见性与分页测试 |
 | 响应式帖子流与评论热度 | `/home`、`/following`、`/post/:id` | PostgreSQL、静态 CSS/JS | 双主题低对比度布局；帖子多图横向轮播；主页展示高赞评论；评论可点赞/取消点赞；网页评论失败显示稳定提示 | 静态模板、迁移和接口契约审查 |
-| 正文向量检索 | 内部能力 | FastEmbed、Psycopg 3、pgvector | 已实现 | PostgreSQL pgvector round-trip |
+| 正文向量检索 | 内部能力 | ONNX Runtime + tokenizers (`bge-small-zh-v1.5`)、Psycopg 3、pgvector | 已实现 | PostgreSQL pgvector round-trip |
 | 私聊 RAG Bot | `/chat` 中 `shareo_bot` | PostgreSQL outbox、Redis Streams、RAG、LLM | 消息与任务 outbox 同事务，publisher 可重试补发。内部 `401` 时保留 pending 条目供 Worker 重领。可见引用包含帖子图片、作者和摘要预览 | 故障恢复和引用测试；历史 v1 RAG 机器评测见 [Final Freeze](evidence/final-freeze/README.md) |
-| 只读社区知识 Agent | 搜索页“问问小O”进入专属 Agent 会话 | LangGraph、RAG、pgvector、Go 内部只读接口 | Bot 不出现在普通私聊列表；复用既有会话与 `ai_mode=agent`，按问题意图收窄工具面，不新增公开 Agent API | 当前报告 v1 的 36 条真实 Provider 评测；完整来源覆盖率 `0.9722`、引用精度 `0.9583`、禁止/额外工具 `0`、注入拒答失败 `0` |
+| 只读社区知识 Agent | 搜索页“问问小O”进入专属 Agent 会话 | 纯异步受控循环、RAG、pgvector、Go 内部只读接口 | Bot 不出现在普通私聊列表；复用既有会话与 `ai_mode=agent`，按问题意图收窄工具面，不新增公开 Agent API | 当前报告 v1 的 36 条真实 Provider 评测；完整来源覆盖率 `0.9722`、引用精度 `0.9583`、禁止/额外工具 `0`、注入拒答失败 `0` |
 
 ## 内容可见性
 

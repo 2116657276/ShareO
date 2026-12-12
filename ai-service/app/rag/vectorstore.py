@@ -4,7 +4,7 @@ import uuid
 from collections.abc import Sequence
 from typing import Any
 
-from pgvector import Vector
+from pgvector import HalfVector, Vector
 
 from app.core.pgvector import PostgresVectorDatabase
 
@@ -57,29 +57,72 @@ class TextVectorStore:
                 await cursor.execute(
                     "DELETE FROM ai.post_chunk_embeddings WHERE post_id = %s", (int(post_id),)
                 )
-                for item in points:
-                    payload = item["payload"]
-                    chunk_id = str(payload["chunk_id"])
+                if points:
+                    ids = [point_id(str(item["payload"]["chunk_id"])) for item in points]
+                    post_ids = [int(post_id) for _ in points]
+                    chunk_ids = [str(item["payload"]["chunk_id"]) for item in points]
+                    chunk_texts = [str(item["payload"]["chunk_text"]) for item in points]
+                    model_names = [str(item["payload"].get("model_name", "")) for item in points]
+                    model_revisions = [
+                        str(
+                            item["payload"].get(
+                                "model_revision", item["payload"].get("model_name", "")
+                            )
+                        )
+                        for item in points
+                    ]
+                    content_hashes = [
+                        str(item["payload"].get("source_content_hash", "")) for item in points
+                    ]
+                    chunk_versions = [
+                        str(item["payload"].get("chunk_version", "")) for item in points
+                    ]
+                    chunk_counts = [
+                        int(item["payload"].get("chunk_count", len(points))) for item in points
+                    ]
+                    created_ats = [item["payload"].get("created_at") for item in points]
+                    embeddings = [Vector(list(item["vector"])) for item in points]
                     await cursor.execute(
                         """
                         INSERT INTO ai.post_chunk_embeddings
-                            (id, post_id, chunk_id, chunk_text, model_name, created_at, embedding)
-                        VALUES (%s, %s, %s, %s, %s, %s, %s)
+                            (id, post_id, chunk_id, chunk_text, model_name, model_revision,
+                             source_content_hash, chunk_version, chunk_count, created_at, embedding)
+                        SELECT * FROM unnest(
+                            %s::uuid[],
+                            %s::bigint[],
+                            %s::text[],
+                            %s::text[],
+                            %s::text[],
+                            %s::text[],
+                            %s::text[],
+                            %s::text[],
+                            %s::integer[],
+                            %s::timestamptz[],
+                            %s::vector[]
+                        )
                         ON CONFLICT (chunk_id) DO UPDATE SET
                             post_id = EXCLUDED.post_id,
                             chunk_text = EXCLUDED.chunk_text,
                             model_name = EXCLUDED.model_name,
+                            model_revision = EXCLUDED.model_revision,
+                            source_content_hash = EXCLUDED.source_content_hash,
+                            chunk_version = EXCLUDED.chunk_version,
+                            chunk_count = EXCLUDED.chunk_count,
                             created_at = EXCLUDED.created_at,
                             embedding = EXCLUDED.embedding
                         """,
                         (
-                            point_id(chunk_id),
-                            int(post_id),
-                            chunk_id,
-                            str(payload["chunk_text"]),
-                            str(payload.get("model_name", "")),
-                            payload.get("created_at"),
-                            Vector(list(item["vector"])),
+                            ids,
+                            post_ids,
+                            chunk_ids,
+                            chunk_texts,
+                            model_names,
+                            model_revisions,
+                            content_hashes,
+                            chunk_versions,
+                            chunk_counts,
+                            created_ats,
+                            embeddings,
                         ),
                     )
 
@@ -90,18 +133,36 @@ class TextVectorStore:
         )
 
     async def search(self, vector: Sequence[float], limit: int) -> list[dict[str, Any]]:
+        requested = int(limit)
+        if requested <= 0:
+            return []
         await self.ensure_collection()
-        query_vector = Vector(list(vector))
-        rows = await self.database.fetch_all(
-            """
+        values = list(vector)
+        query_vector = Vector(values)
+        query_half = HalfVector(values)
+        candidate_limit = max(requested * 3, 40)
+        sql = f"""
+            WITH candidates AS (
+                SELECT post_id, chunk_id, chunk_text, embedding
+                FROM ai.post_chunk_embeddings
+                ORDER BY (embedding::halfvec({VECTOR_SIZE})) <=> %s
+                LIMIT %s
+            )
             SELECT post_id, chunk_id, chunk_text,
                    1 - (embedding <=> %s) AS score
-            FROM ai.post_chunk_embeddings
+            FROM candidates
             ORDER BY embedding <=> %s
             LIMIT %s
-            """,
-            (query_vector, query_vector, int(limit)),
-        )
+            """
+        params = (query_half, candidate_limit, query_vector, query_vector, requested)
+        if candidate_limit > 40:
+            rows = await self.database.fetch_all(
+                sql,
+                params,
+                local_settings=[("hnsw.ef_search", str(min(candidate_limit, 1000)))],
+            )
+        else:
+            rows = await self.database.fetch_all(sql, params)
         return [
             {
                 "post_id": int(row["post_id"]),
@@ -126,15 +187,41 @@ class TextVectorStore:
         }
 
     async def inventory(self) -> list[dict[str, Any]]:
+        return await self.inventory_range()
+
+    async def inventory_range(
+        self,
+        *,
+        after_post_id: int = 0,
+        max_post_id: int | None = None,
+        limit: int | None = None,
+    ) -> list[dict[str, Any]]:
         await self.ensure_collection()
-        rows = await self.database.fetch_all(
-            "SELECT post_id, chunk_id, model_name FROM ai.post_chunk_embeddings ORDER BY post_id, chunk_id"
+        conditions = ["post_id > %s"]
+        params: list[Any] = [int(after_post_id)]
+        if max_post_id is not None:
+            conditions.append("post_id <= %s")
+            params.append(int(max_post_id))
+        query = (
+            "SELECT post_id, chunk_id, model_name, model_revision, "
+            "source_content_hash, chunk_version, chunk_count "
+            "FROM ai.post_chunk_embeddings "
+            f"WHERE {' AND '.join(conditions)} "
+            "ORDER BY post_id, chunk_id"
         )
+        if limit is not None:
+            query += " LIMIT %s"
+            params.append(int(limit))
+        rows = await self.database.fetch_all(query, tuple(params))
         return [
             {
                 "post_id": int(row["post_id"]),
                 "chunk_id": str(row["chunk_id"]),
                 "model_name": str(row["model_name"]),
+                "model_revision": str(row.get("model_revision") or row["model_name"]),
+                "source_content_hash": str(row.get("source_content_hash", "")),
+                "chunk_version": str(row.get("chunk_version", "")),
+                "chunk_count": int(row.get("chunk_count", 0)),
             }
             for row in rows
         ]

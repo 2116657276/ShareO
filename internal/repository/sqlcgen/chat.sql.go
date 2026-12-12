@@ -7,10 +7,13 @@ package sqlcgen
 
 import (
 	"context"
+	"time"
 )
 
 const advanceReadMarker = `-- name: AdvanceReadMarker :execrows
-UPDATE conversation_members SET last_read_message_id = GREATEST(last_read_message_id, $1::bigint)
+UPDATE conversation_members
+SET last_read_message_id = GREATEST(last_read_message_id, $1::bigint),
+    unread_count = 0
 WHERE conversation_id = $2 AND user_id = $3
 `
 
@@ -30,8 +33,7 @@ func (q *Queries) AdvanceReadMarker(ctx context.Context, arg AdvanceReadMarkerPa
 
 const countPendingBotTasks = `-- name: CountPendingBotTasks :one
 SELECT count(*) FROM bot_task_outbox AS task
-JOIN messages AS message ON message.id = task.message_id
-WHERE message.sender_id = $1
+WHERE task.sender_id = $1
   AND task.status IN ('pending', 'published')
   AND NOT EXISTS (SELECT 1 FROM bot_replies AS reply WHERE reply.source_message_id = task.message_id)
 `
@@ -44,17 +46,18 @@ func (q *Queries) CountPendingBotTasks(ctx context.Context, senderID int64) (int
 }
 
 const enqueueBotTask = `-- name: EnqueueBotTask :exec
-INSERT INTO bot_task_outbox (conversation_id, message_id)
-VALUES ($1, $2)
+INSERT INTO bot_task_outbox (conversation_id, message_id, sender_id)
+VALUES ($1, $2, $3)
 `
 
 type EnqueueBotTaskParams struct {
 	ConversationID int64
 	MessageID      int64
+	SenderID       int64
 }
 
 func (q *Queries) EnqueueBotTask(ctx context.Context, arg EnqueueBotTaskParams) error {
-	_, err := q.db.Exec(ctx, enqueueBotTask, arg.ConversationID, arg.MessageID)
+	_, err := q.db.Exec(ctx, enqueueBotTask, arg.ConversationID, arg.MessageID, arg.SenderID)
 	return err
 }
 
@@ -82,4 +85,129 @@ type LinkBotReplyParams struct {
 func (q *Queries) LinkBotReply(ctx context.Context, arg LinkBotReplyParams) error {
 	_, err := q.db.Exec(ctx, linkBotReply, arg.SourceMessageID, arg.ReplyMessageID)
 	return err
+}
+
+const listConversationPreviews = `-- name: ListConversationPreviews :many
+SELECT
+    c.id AS conversation_id,
+    c.dm_key,
+    c.created_at AS conversation_created_at,
+    c.updated_at AS conversation_updated_at,
+    c.last_message_id,
+    self_cm.id AS self_member_id,
+    self_cm.last_read_message_id AS self_last_read_message_id,
+    self_cm.unread_count AS self_unread_count,
+    self_cm.joined_at AS self_joined_at,
+    self_u.username AS self_username,
+    self_u.avatar_url AS self_avatar_url,
+    self_u.bio AS self_bio,
+    self_u.is_bot AS self_is_bot,
+    peer_cm.id AS peer_member_id,
+    peer_cm.user_id AS peer_user_id,
+    peer_cm.last_read_message_id AS peer_last_read_message_id,
+    peer_cm.joined_at AS peer_joined_at,
+    peer_u.username AS peer_username,
+    peer_u.avatar_url AS peer_avatar_url,
+    peer_u.bio AS peer_bio,
+    peer_u.is_bot AS peer_is_bot,
+    lm.id AS last_msg_id,
+    lm.sender_id AS last_msg_sender_id,
+    lm.content AS last_msg_content,
+    lm.meta::text AS last_msg_meta,
+    lm.created_at AS last_msg_created_at,
+    f.created_at AS followed_at
+FROM conversation_members AS self_cm
+JOIN conversations AS c ON c.id = self_cm.conversation_id
+JOIN users AS self_u ON self_u.id = self_cm.user_id
+LEFT JOIN conversation_members AS peer_cm
+    ON peer_cm.conversation_id = c.id AND peer_cm.user_id <> self_cm.user_id
+LEFT JOIN users AS peer_u ON peer_u.id = peer_cm.user_id
+LEFT JOIN messages AS lm ON lm.id = c.last_message_id
+LEFT JOIN follows AS f ON f.follower_id = self_cm.user_id AND f.followee_id = peer_cm.user_id
+WHERE self_cm.user_id = $1
+ORDER BY c.updated_at DESC, c.id DESC
+LIMIT $2
+`
+
+type ListConversationPreviewsParams struct {
+	UserID     int64
+	LimitCount int32
+}
+
+type ListConversationPreviewsRow struct {
+	ConversationID        int64
+	DmKey                 string
+	ConversationCreatedAt time.Time
+	ConversationUpdatedAt time.Time
+	LastMessageID         *int64
+	SelfMemberID          int64
+	SelfLastReadMessageID int64
+	SelfUnreadCount       int32
+	SelfJoinedAt          time.Time
+	SelfUsername          string
+	SelfAvatarURL         string
+	SelfBio               string
+	SelfIsBot             int16
+	PeerMemberID          *int64
+	PeerUserID            *int64
+	PeerLastReadMessageID *int64
+	PeerJoinedAt          *time.Time
+	PeerUsername          *string
+	PeerAvatarURL         *string
+	PeerBio               *string
+	PeerIsBot             *int16
+	LastMsgID             *int64
+	LastMsgSenderID       *int64
+	LastMsgContent        *string
+	LastMsgMeta           *string
+	LastMsgCreatedAt      *time.Time
+	FollowedAt            *time.Time
+}
+
+func (q *Queries) ListConversationPreviews(ctx context.Context, arg ListConversationPreviewsParams) ([]ListConversationPreviewsRow, error) {
+	rows, err := q.db.Query(ctx, listConversationPreviews, arg.UserID, arg.LimitCount)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := make([]ListConversationPreviewsRow, 0)
+	for rows.Next() {
+		var i ListConversationPreviewsRow
+		if err := rows.Scan(
+			&i.ConversationID,
+			&i.DmKey,
+			&i.ConversationCreatedAt,
+			&i.ConversationUpdatedAt,
+			&i.LastMessageID,
+			&i.SelfMemberID,
+			&i.SelfLastReadMessageID,
+			&i.SelfUnreadCount,
+			&i.SelfJoinedAt,
+			&i.SelfUsername,
+			&i.SelfAvatarURL,
+			&i.SelfBio,
+			&i.SelfIsBot,
+			&i.PeerMemberID,
+			&i.PeerUserID,
+			&i.PeerLastReadMessageID,
+			&i.PeerJoinedAt,
+			&i.PeerUsername,
+			&i.PeerAvatarURL,
+			&i.PeerBio,
+			&i.PeerIsBot,
+			&i.LastMsgID,
+			&i.LastMsgSenderID,
+			&i.LastMsgContent,
+			&i.LastMsgMeta,
+			&i.LastMsgCreatedAt,
+			&i.FollowedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }

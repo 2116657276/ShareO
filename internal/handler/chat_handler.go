@@ -89,12 +89,23 @@ func (h *ChatHandler) ServeWS(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *ChatHandler) ListConversations(w http.ResponseWriter, r *http.Request) {
-	conversations, err := h.chatSvc.ListConversations(r.Context(), middleware.UserID(r))
+	jsonBytes, gzipBytes, err := h.chatSvc.ListConversationsEncoded(r.Context(), middleware.UserID(r))
 	if err != nil {
 		handleChatError(w, err)
 		return
 	}
-	response.Success(w, service.ToPublicConversations(conversations))
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	if len(gzipBytes) > 0 && strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+		w.Header().Set("Content-Encoding", "gzip")
+		w.Header().Add("Vary", "Accept-Encoding")
+		w.Header().Set("Content-Length", strconv.Itoa(len(gzipBytes)))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(gzipBytes)
+		return
+	}
+	w.Header().Set("Content-Length", strconv.Itoa(len(jsonBytes)))
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(jsonBytes)
 }
 
 func (h *ChatHandler) CreateConversation(w http.ResponseWriter, r *http.Request) {

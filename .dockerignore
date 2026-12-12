@@ -6,6 +6,8 @@
 .codex
 .env
 .env.*
+**/shareo-r2.env
+**/r2.env
 config.yaml
 config.e2e.yaml.example
 ai-service

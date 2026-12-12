@@ -4,7 +4,27 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 )
+
+func TestAuthL1TTLCachedAndReloadable(t *testing.T) {
+	t.Cleanup(func() {
+		ReloadAuthL1TTL()
+	})
+	t.Setenv("SHAREO_AUTH_L1_TTL_SEC", "12")
+	ReloadAuthL1TTL()
+	if got := authL1TTL(); got != 12*time.Second {
+		t.Fatalf("authL1TTL() = %v, want 12s", got)
+	}
+	SetAuthL1TTL(0)
+	if got := authL1TTL(); got != 0 {
+		t.Fatalf("authL1TTL() = %v, want 0", got)
+	}
+	SetAuthL1TTL(15 * time.Second)
+	if got := authL1TTL(); got != 15*time.Second {
+		t.Fatalf("authL1TTL() = %v, want 15s", got)
+	}
+}
 
 func TestLoginCacheOperationsFailClosedWhenRedisIsNotInitialized(t *testing.T) {
 	previous := RDB

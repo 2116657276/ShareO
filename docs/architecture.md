@@ -1,6 +1,6 @@
 # ShareO 架构
 
-> 运行入口更新于 2026-11-23。部署与故障排查见 [运行手册](operations/runbook.md)，评测证据见 [Final Freeze 证据归档](evidence/final-freeze/README.md)。
+> 更新于 2026-12-09。部署与故障排查见 [运行手册](operations/runbook.md)，评测证据见 [Final Freeze 证据归档](evidence/final-freeze/README.md)，低内存分支的深度性能与资源优化路线见 [ADR-010](adr/ADR-010-low-memory-performance-architecture.md) 与 [低内存与性能深度优化设计](design/low-memory-optimization.md)。
 
 ## 服务拓扑
 
@@ -8,13 +8,13 @@
 浏览器
   │ HTTP / WebSocket
   ▼
-  Go 模块化单体 ───────► PostgreSQL 17（16 张业务表，业务真相）
+  Go 模块化单体 ───────► PostgreSQL 17（18 张业务表，业务真相）
   ├─────────────────► Redis（缓存、当前会话校验、在线状态、2 个 Streams）
   ├─────────────────► MinIO（图片对象）
   └─内部 HTTP/token─► Python FastAPI 单进程
                         ├─API + index_post consumer + bot_tasks consumer
-                        ├─Chinese-CLIP / FastEmbed
-                        ├─RAG pipeline + LangGraph 只读 Agent（已实现）
+                        ├─Chinese-CLIP / BGE (ONNX Runtime + tokenizers)
+                        ├─RAG pipeline + 纯异步受控只读 Agent（已实现）
                         ├────────────────► PostgreSQL `ai` schema / pgvector（图片与正文向量）
                         └────────────────► 配置的 OpenAI-compatible LLM Provider
 ```
@@ -30,18 +30,18 @@
 | 登录令牌、缓存、在线状态 | Go | Go | Feed/在线状态使用 TTL；受保护请求当前必须先通过 Redis 令牌校验，再用 PostgreSQL `session_version` 做持久化撤销判断 |
 | `index_post`、`bot_tasks` | Go 生产、Python 消费 | Go/Python | 四次处理、重领、最终 ACK |
 | `bot_task_outbox` | Go 事务写入、Go publisher 标记 | Go | Redis 故障/重启后按退避补发 |
-| `ai.image_embeddings`、`ai.post_chunk_embeddings` | Python | Python；Go 获取搜索结果 | 幂等事件、回填、对账 |
+| `ai` schema 向量表（`image_embeddings*`、`post_chunk_embeddings`） | Python | Python；Go 获取搜索结果 | 幂等事件、回填、指纹对账（`halfvec` 表达 HNSW + 原精度重排） |
 | LLM 回答候选 | Python | Go 回调接收 | 重试或固定兜底 |
 
 PostgreSQL 是业务真相；初始化脚本只建立 schema 并写入固定 Bot 引导记录，运行时业务写入由 Go 独占。`ai` schema 中的 pgvector 表是可重建派生数据，Redis Stream 不承担长期业务事实。
 
-## 16 张表数据域
+## 18 张表数据域
 
 - 社区：`users`、`posts`、`post_images`、`comments`、`likes`、`favorites`、`follows`、`notifications`、`system_logs`。
 - 评论：`comment_likes`。
 - 私聊：`conversations`、`conversation_members`、`messages`。
 - Bot：`bot_replies`、`bot_task_outbox`。
-- 上传生命周期：`upload_artifacts`（owner、批次、过期和帖子绑定）。
+- 上传生命周期与存储配额：`upload_artifacts`（owner、批次、过期和帖子绑定）、`upload_cleanup_tasks`（过期或未登记对象的持久退避清理队列）、`r2_usage`（R2 累计配额计数）。
 
 详细约束见 [数据模型参考](reference/data-model.md)。
 
@@ -53,7 +53,7 @@ PostgreSQL 是业务真相；初始化脚本只建立 schema 并写入固定 Bot
 审核/编辑/驳回/删除 → index_post
   → Go 索引载荷与图片代理
   → Chinese-CLIP 写 images
-  → FastEmbed 写 post_chunks
+  → BGE ONNX 写 post_chunks
 ```
 
 ### Bot 回复
@@ -119,7 +119,7 @@ ShareO 的默认在线推理是固定 RAG，而不是自由规划：查询改写
 ```text
 用户发送 ai_mode=agent → 消息与 bot_task_outbox 同事务
   → publisher 发布 bot_tasks
-  → LangGraph StateGraph
+  → 纯异步受控 Agent 循环
   → 按问题意图收窄工具面
   → semantic_search / keyword_search / read_posts / search_images
   → Go 可见性复核后的观察结果

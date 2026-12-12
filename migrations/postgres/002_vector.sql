@@ -11,8 +11,13 @@ CREATE TABLE IF NOT EXISTS ai.image_embeddings (
     embedding vector(512) NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_ai_image_embeddings_post ON ai.image_embeddings(post_id);
-CREATE INDEX IF NOT EXISTS idx_ai_image_embeddings_embedding
-    ON ai.image_embeddings USING hnsw (embedding vector_cosine_ops);
+DO $$
+BEGIN
+    IF to_regclass('ai.idx_ai_image_embeddings_embedding_halfvec') IS NULL THEN
+        CREATE INDEX IF NOT EXISTS idx_ai_image_embeddings_embedding
+            ON ai.image_embeddings USING hnsw (embedding vector_cosine_ops);
+    END IF;
+END $$;
 
 CREATE TABLE IF NOT EXISTS ai.post_chunk_embeddings (
     id UUID PRIMARY KEY,
@@ -25,5 +30,10 @@ CREATE TABLE IF NOT EXISTS ai.post_chunk_embeddings (
     CONSTRAINT uk_ai_post_chunk_embeddings_chunk UNIQUE (chunk_id)
 );
 CREATE INDEX IF NOT EXISTS idx_ai_post_chunk_embeddings_post ON ai.post_chunk_embeddings(post_id);
-CREATE INDEX IF NOT EXISTS idx_ai_post_chunk_embeddings_embedding
-    ON ai.post_chunk_embeddings USING hnsw (embedding vector_cosine_ops);
+DO $$
+BEGIN
+    IF to_regclass('ai.idx_ai_post_chunk_embeddings_embedding_halfvec') IS NULL THEN
+        CREATE INDEX IF NOT EXISTS idx_ai_post_chunk_embeddings_embedding
+            ON ai.post_chunk_embeddings USING hnsw (embedding vector_cosine_ops);
+    END IF;
+END $$;

@@ -189,13 +189,11 @@ func (h *AdminHandler) UpdateUserStatus(w http.ResponseWriter, r *http.Request) 
 		respondAdminMutationError(w, r, "update_user_status", err)
 		return
 	}
-	if req.Status == model.UserStatusBanned {
-		if err := repository.DeleteLoginToken(r.Context(), userID); err != nil {
-			slog.Warn("failed to revoke banned user's login cache", "user_id", userID, "err", err)
-		}
-		if h.disconnector != nil {
-			h.disconnector.DisconnectUser(userID)
-		}
+	if err := repository.DeleteLoginToken(r.Context(), userID); err != nil {
+		slog.Warn("failed to clear user login cache on status change", "user_id", userID, "status", req.Status, "err", err)
+	}
+	if req.Status == model.UserStatusBanned && h.disconnector != nil {
+		h.disconnector.DisconnectUser(userID)
 	}
 	response.Success(w, nil)
 }

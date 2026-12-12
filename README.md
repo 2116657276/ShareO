@@ -14,7 +14,7 @@ ShareO 是一个 Go 主导的 AI 原生社区后端与多模态 RAG 项目。它
 - 图片上传记录 owner、批次和过期时间，发帖在同一事务内绑定对象；未绑定对象由本机定时任务有界回收。
 - 正文混合搜贴：BGE/pgvector 语义召回与 PostgreSQL `LIKE` 关键词召回独立融合。
 - Chinese-CLIP + pgvector 中文语义搜图，公开结果由 Go 做最终可见性复核。
-- 默认私聊 Bot 固定走可预测的 RAG 管线；只有用户显式开启深度分析后，才进入 LangGraph 只读 Agent。Agent 是增强能力，不是默认主链路。
+- 默认私聊 Bot 固定走可预测的 RAG 管线；只有用户显式开启深度分析后，才进入受控只读 Agent 循环。Agent 是增强能力，不是默认主链路。
 - Agent 仅有语义检索、关键词检索、帖子读取和图片检索四类工具，不具备写入、外部调用、长期记忆或多 Agent 能力。
 
 转帖、话题、群聊、写入型 Agent、外部工具、独立 Bot 页面、音视频和生产级多租户不在范围内。
@@ -27,9 +27,9 @@ Go 侧使用 Go `1.26.11`、Chi v5、pgx v5 / pgxpool 和 sqlc，数据库为 Po
 浏览器
   → Go 服务 → PostgreSQL / Redis / MinIO / WebSocket
           → 内部 HTTP + Token → Python FastAPI
-                                  → Chinese-CLIP / FastEmbed
+                                  → Chinese-CLIP / BGE (ONNX Runtime + tokenizers)
                                   → PostgreSQL `ai` schema / pgvector
-                                  → RAG / LangGraph Agent / LLM
+                                  → RAG / 受控只读 Agent / LLM
 ```
 
 Go 是业务数据和 PostgreSQL `public` schema 的唯一写者，负责认证、权限、审核、社区、聊天和 Bot 回复；Python 只写同一实例 `ai` schema 的 pgvector 派生表，负责 embedding、向量检索、RAG、Agent 和 Redis Streams consumer。MinIO 凭证只由 Go 持有，Python 通过 Go 图片代理读取图片。所有公开帖子和引用最终都必须满足 `approved AND is_deleted=0`。
@@ -39,7 +39,7 @@ Go 是业务数据和 PostgreSQL `public` schema 的唯一写者，负责认证�
 ```text
 发布 → 审核 → index_post → Redis Streams → 图片/正文索引 → pgvector → 搜索 → Go 可见性复核
 私聊 → PostgreSQL 消息 + outbox 同事务 → outbox 重试发布 bot_tasks → RAG → 引用白名单 → Go 二次校验 → Bot 落库 → WebSocket
-ai_mode=agent → LangGraph → 四类只读工具 → 脱敏轨迹 → 引用复核 → 回复展示
+ai_mode=agent → 受控只读 Agent 循环 → 四类只读工具 → 脱敏轨迹 → 引用复核 → 回复展示
 ```
 
 ## 工程重点
@@ -112,7 +112,8 @@ SHAREO_ENABLE_PRIVATE_EVIDENCE=1 python3 scripts/check_docs.py
 - [Final Freeze 证据归档](docs/evidence/final-freeze/README.md)：当前报告运行与历史对照的脱敏归档入口；权威运行指针和三轮复评仍待收口。
 - [架构](docs/architecture.md)、[功能矩阵](docs/features.md)、[API 参考](docs/reference/api.md)、[数据模型](docs/reference/data-model.md)。
 - [当前评测规范](docs/eval/README.md)与[运行记录](docs/eval/experiments.md)。
-- [运行手册](docs/operations/runbook.md)、[ADR](docs/adr/)。
+- [运行手册](docs/operations/runbook.md)、[ADR](docs/adr/)（含 [ADR-010 低内存与性能演进](docs/adr/ADR-010-low-memory-performance-architecture.md)）。
+- [低内存与性能深度优化设计](docs/design/low-memory-optimization.md)：低内存部署的分阶段重构方案与验收门禁。
 - [MIT License](LICENSE)：项目开源许可。
 
 历史过程由 Git 提交记录追溯；当前文档只保留稳定设计、当前状态和可复核证据。

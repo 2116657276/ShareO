@@ -38,8 +38,8 @@ jobs:
           IMAGE_SHA: ${{ inputs.image_manifest_sha256 }}
           BGE_SHA: ${{ inputs.bge_manifest_sha256 }}
         run: |
-          if [[ "$GITHUB_REF" != refs/heads/low-mem ]]; then
-            echo "Select the low-mem branch for a VPS release." >&2
+          if [[ "$GITHUB_REF" != refs/heads/main ]]; then
+            echo "Select the main branch for a VPS release." >&2
             exit 1
           fi
           case "$IMAGE_BACKEND" in

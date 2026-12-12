@@ -88,33 +88,21 @@ func (r *CommentLikeRepo) Toggle(userID, commentID int64) (bool, int, error) {
 			liked = true
 		}
 
-		tag, err := tx.Exec(
+		delta := -1
+		if liked {
+			delta = 1
+		}
+		if err := tx.QueryRow(
 			ctx,
 			`UPDATE comments
-			 SET like_count = (
-			     SELECT COUNT(*)
-			     FROM comment_likes
-			     WHERE comment_id = $1
-			 )
-			 WHERE id = $1`,
+			 SET like_count = GREATEST(0, like_count + $2)
+			 WHERE id = $1
+			 RETURNING like_count`,
 			commentID,
-		)
-		if err := requireAffected(tag, err); err != nil {
+			delta,
+		).Scan(&likeCount); err != nil {
 			return err
 		}
-		row, err := selectRow[commentLikeCountRow](
-			ctx,
-			tx,
-			`SELECT like_count FROM comments WHERE id = $1`,
-			commentID,
-		)
-		if err != nil {
-			return err
-		}
-		if row == nil {
-			return ErrNotFound
-		}
-		likeCount = row.LikeCount
 		return nil
 	})
 	return liked, likeCount, err

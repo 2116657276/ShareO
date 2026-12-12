@@ -3,7 +3,9 @@ import pathlib
 
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-SPEC = importlib.util.spec_from_file_location("seed_local_photos", ROOT / "scripts/seed_local_photos.py")
+SPEC = importlib.util.spec_from_file_location(
+    "seed_local_photos", ROOT / "scripts/seed_local_photos.py"
+)
 assert SPEC and SPEC.loader
 seed = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(seed)

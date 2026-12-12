@@ -10,11 +10,18 @@ from app.config import settings
 from app.agent.graph import AgentRunner
 from app.rag.pipeline import NO_ANSWER, RAGPipeline
 from app.rag.provider import LLMConfigurationError, LLMError, LLMResponseError
+from app.workers.consumer import DeferTaskError
 
 logger = logging.getLogger(__name__)
 FALLBACK_MESSAGE = "AI 当前暂不可用，请稍后重试。"
 MAX_INT64 = 2**63 - 1
 MAX_CALLBACK_CITATIONS = 5
+ORDER_PENDING_HEADER = "X-ShareO-Retry-Reason"
+ORDER_PENDING_REASON = "order_pending"
+
+
+def _is_order_pending_response(response: httpx.Response) -> bool:
+    return response.headers.get(ORDER_PENDING_HEADER, "").strip().lower() == ORDER_PENDING_REASON
 
 
 def is_permanent_http_error(status_code: int) -> bool:
@@ -65,6 +72,8 @@ class BotTaskHandler:
             f"{self.go_base_url}/internal/bot/tasks/{message_id}",
             headers=self.headers,
         )
+        if _is_order_pending_response(response):
+            raise DeferTaskError(f"predecessor bot task still pending message_id={message_id}")
         if is_permanent_http_error(response.status_code):
             logger.warning(
                 "dropping invalid bot task message_id=%d status=%d",
@@ -102,6 +111,8 @@ class BotTaskHandler:
                 **({"agent_trace": trace} if trace is not None else {}),
             },
         )
+        if _is_order_pending_response(response):
+            raise DeferTaskError(f"predecessor bot task still pending message_id={message_id}")
         if is_permanent_http_error(response.status_code):
             logger.warning(
                 "dropping permanent bot callback failure message_id=%d status=%d",

@@ -25,6 +25,9 @@ async def test_text_indexer_builds_deterministic_chunks(monkeypatch):
     assert post_id == 7
     assert [item["chunk_id"] for item in points] == ["7:0", "7:1"]
     assert all(item["payload"]["model_name"] == FakeEmbedder.model_name for item in points)
+    assert all(item["payload"]["chunk_version"] == "v2:10:2" for item in points)
+    assert all(item["payload"]["chunk_count"] == 2 for item in points)
+    assert all(len(item["payload"]["source_content_hash"]) == 64 for item in points)
 
 
 @pytest.mark.asyncio

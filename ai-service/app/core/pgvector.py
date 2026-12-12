@@ -55,9 +55,26 @@ class PostgresVectorDatabase:
                 row = await cursor.fetchone()
                 return dict(row) if row is not None else None
 
-    async def fetch_all(self, query: str, params: Sequence[Any] = ()) -> list[dict[str, Any]]:
-        async with self.pool.connection() as connection:
+    async def fetch_all(
+        self,
+        query: str,
+        params: Sequence[Any] = (),
+        *,
+        local_settings: Sequence[tuple[str, str]] = (),
+    ) -> list[dict[str, Any]]:
+        if not local_settings:
+            async with self.pool.connection() as connection:
+                async with connection.cursor(row_factory=dict_row) as cursor:
+                    await cursor.execute(query, params)
+                    rows = await cursor.fetchall()
+                    return [dict(row) for row in rows]
+        async with self.transaction() as connection:
             async with connection.cursor(row_factory=dict_row) as cursor:
+                for setting_name, setting_value in local_settings:
+                    await cursor.execute(
+                        "SELECT set_config(%s, %s, true)",
+                        (setting_name, setting_value),
+                    )
                 await cursor.execute(query, params)
                 rows = await cursor.fetchall()
                 return [dict(row) for row in rows]

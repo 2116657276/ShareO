@@ -185,3 +185,61 @@ def test_verify_post_approved_uses_internal_visibility_contract(monkeypatch):
         assert not eval_ai._verify_post_approved(client, 42)
         with pytest.raises(eval_ai.httpx.HTTPStatusError):
             eval_ai._verify_post_approved(client, 42)
+
+
+def test_send_message_retries_429_and_excludes_backoff_from_latency(monkeypatch):
+    sleeps: list[float] = []
+    now = [100.0]
+
+    def fake_perf_counter() -> float:
+        return now[0]
+
+    def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        now[0] += seconds
+
+    monkeypatch.setattr(eval_ai.time, "perf_counter", fake_perf_counter)
+    monkeypatch.setattr(eval_ai.time, "sleep", fake_sleep)
+
+    attempts = 0
+
+    def respond(request):
+        nonlocal attempts
+        attempts += 1
+        now[0] += 0.05
+        if attempts == 1:
+            return eval_ai.httpx.Response(429, headers={"Retry-After": " 1.5 "})
+        if attempts == 2:
+            return eval_ai.httpx.Response(429, headers={"Retry-After": "invalid"})
+        return eval_ai.httpx.Response(200, json={"code": 0, "data": {"id": 77}})
+
+    class FakeClient(eval_ai.httpx.Client):
+        def __init__(self, **kwargs):
+            super().__init__(
+                base_url="http://shareo.test",
+                transport=eval_ai.httpx.MockTransport(respond),
+            )
+
+    monkeypatch.setattr(eval_ai.httpx, "Client", FakeClient)
+    monkeypatch.setattr(eval_ai, "_get_user_token", lambda client, username, password: "tok")
+    monkeypatch.setattr(eval_ai, "_find_bot_user", lambda client, token: 1)
+    monkeypatch.setattr(eval_ai, "_ensure_conversation", lambda client, token, bot_id: 2)
+
+    def wait_reply(client, token, conv_id, source_id, timeout=120):
+        assert source_id == 77
+        now[0] += 0.25
+        return {"content": "答复", "metadata": {"citations": [{"post_id": 10}]}}
+
+    monkeypatch.setattr(eval_ai, "_wait_for_bot_reply", wait_reply)
+    monkeypatch.setattr(eval_ai, "_verify_post_accessible", lambda client, pid: True)
+    monkeypatch.setattr(eval_ai, "_verify_post_approved", lambda client, pid: True)
+
+    result = eval_ai.evaluate_rag(
+        "http://shareo.test",
+        [{"question": "测试", "expected_source_post_ids": [10], "label_status": "complete"}],
+    )
+    assert sleeps == [1.5, 5.0]
+    assert result["report"]["failed_queries"] == 0
+    # Latency should only include the accepted attempt (50ms) + wait_reply (250ms) = 300ms,
+    # excluding the 1.5s + 5.0s 429 backoff sleeps.
+    assert result["report"]["latency_p50_ms"] == pytest.approx(300.0, abs=1.0)

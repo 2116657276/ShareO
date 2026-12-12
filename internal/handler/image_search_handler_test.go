@@ -7,11 +7,13 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/zhoujianlin/ShareO/internal/model"
+	"github.com/zhoujianlin/ShareO/internal/service"
 )
 
 type fakeImageSearchPosts struct {
@@ -136,5 +138,62 @@ func TestImageSearchMapsAITimeoutToServiceUnavailable(t *testing.T) {
 	router.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/api/v1/search/images?q=山", nil))
 	if recorder.Code != http.StatusServiceUnavailable {
 		t.Fatalf("status=%d body=%s", recorder.Code, recorder.Body.String())
+	}
+}
+
+func TestImageSearchCacheInvalidationPreventsStaleInFlightWrite(t *testing.T) {
+	var hits atomic.Int32
+	inFlight := make(chan struct{})
+	release := make(chan struct{})
+	ai := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		n := hits.Add(1)
+		if n == 1 {
+			close(inFlight)
+			<-release
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"results":[{"image_id":11,"post_id":1,"object_key":"posts/medium/a.jpg","score":0.9}]}`))
+	}))
+	defer ai.Close()
+
+	h := NewImageSearchHandler(&fakeImageSearchPosts{posts: []model.Post{{ID: 1}}})
+	h.aiBaseURL = ai.URL
+	h.client = ai.Client()
+	r := chi.NewRouter()
+	r.Get("/api/v1/search/images", h.Search)
+
+	done := make(chan int, 1)
+	go func() {
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/search/images?q=雪山", nil))
+		done <- rec.Code
+	}()
+	<-inFlight
+	service.InvalidateSearchCaches()
+	close(release)
+	if code := <-done; code != http.StatusOK {
+		t.Fatalf("1st status=%d", code)
+	}
+
+	// 2nd request must miss because invalidation happened while 1st was in flight.
+	rec2 := httptest.NewRecorder()
+	r.ServeHTTP(rec2, httptest.NewRequest(http.MethodGet, "/api/v1/search/images?q=雪山", nil))
+	if rec2.Code != http.StatusOK || hits.Load() != 2 {
+		t.Fatalf("2nd status=%d hits=%d, want 200 and 2", rec2.Code, hits.Load())
+	}
+
+	// 3rd request hits cache.
+	rec3 := httptest.NewRecorder()
+	r.ServeHTTP(rec3, httptest.NewRequest(http.MethodGet, "/api/v1/search/images?q=雪山", nil))
+	if rec3.Code != http.StatusOK || hits.Load() != 2 {
+		t.Fatalf("3rd status=%d hits=%d, want 200 and 2 (cache hit)", rec3.Code, hits.Load())
+	}
+
+	// Explicit invalidation causes 4th request to re-fetch.
+	service.InvalidateSearchCaches()
+	rec4 := httptest.NewRecorder()
+	r.ServeHTTP(rec4, httptest.NewRequest(http.MethodGet, "/api/v1/search/images?q=雪山", nil))
+	if rec4.Code != http.StatusOK || hits.Load() != 3 {
+		t.Fatalf("4th status=%d hits=%d, want 200 and 3", rec4.Code, hits.Load())
 	}
 }

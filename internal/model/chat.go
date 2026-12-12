@@ -4,10 +4,11 @@ import "time"
 
 // Conversation represents a private direct-message chat.
 type Conversation struct {
-	ID        int64     `json:"id"`
-	DmKey     string    `json:"dm_key"`
-	CreatedAt time.Time `json:"created_at"`
-	UpdatedAt time.Time `json:"updated_at"`
+	ID            int64     `json:"id"`
+	DmKey         string    `json:"dm_key"`
+	LastMessageID *int64    `json:"-"`
+	CreatedAt     time.Time `json:"created_at"`
+	UpdatedAt     time.Time `json:"updated_at"`
 
 	// Non-persisted: populated by service layer for API responses
 	Title       string               `json:"title"`
@@ -22,6 +23,7 @@ type ConversationMember struct {
 	ConversationID    int64     `json:"conversation_id"`
 	UserID            int64     `json:"user_id"`
 	LastReadMessageID int64     `json:"last_read_message_id"`
+	UnreadCount       int       `json:"-"`
 	JoinedAt          time.Time `json:"joined_at"`
 
 	// Association
@@ -55,11 +57,14 @@ type BotTaskOutbox struct {
 	ID             int64      `json:"id"`
 	ConversationID int64      `json:"conversation_id"`
 	MessageID      int64      `json:"message_id"`
+	SenderID       int64      `json:"sender_id,omitempty"`
 	Status         string     `json:"status"`
 	Attempts       int        `json:"attempts"`
 	NextAttemptAt  time.Time  `json:"next_attempt_at"`
 	LastError      string     `json:"last_error"`
 	PublishedAt    *time.Time `json:"published_at,omitempty"`
+	CompletedAt    *time.Time `json:"completed_at,omitempty"`
+	TerminalReason string     `json:"terminal_reason,omitempty"`
 	CreatedAt      time.Time  `json:"created_at"`
 }
 

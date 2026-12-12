@@ -3,6 +3,7 @@ from pathlib import Path
 
 import pytest
 
+from app.commands import eval_agent
 from app.commands.eval_agent import (
     _apply_scoring,
     _create_conversation,
@@ -291,3 +292,63 @@ def test_runtime_internal_token_env_and_state_dir_fallback(monkeypatch, tmp_path
     (state_dir / "internal-token").write_text("replace-with-a-random-value\n", encoding="utf-8")
     monkeypatch.setenv("SHAREO_LOCAL_STATE_DIR", str(state_dir))
     assert eval_agent._runtime_internal_token() == ""
+
+
+def test_load_tasks_accepts_source_reviewed_v2_label_status(tmp_path):
+    dataset = tmp_path / "agent_v2.jsonl"
+    rows = [
+        {
+            "id": f"task-{i:02d}",
+            "question": f"问题 {i}",
+            "expected_source_post_ids": [i],
+            "expected_tools": ["keyword_search_posts"],
+            "label_status": "source_reviewed_v2",
+        }
+        for i in range(1, 37)
+    ]
+    dataset.write_text(
+        "\n".join(json.dumps(row, ensure_ascii=False) for row in rows) + "\n",
+        encoding="utf-8",
+    )
+    loaded = load_tasks(dataset)
+    assert len(loaded) == 36
+    assert loaded[0]["label_status"] == "source_reviewed_v2"
+
+
+def test_send_agent_message_retries_429_and_updates_send_start(monkeypatch):
+    sleeps: list[float] = []
+    now = [200.0]
+
+    def fake_perf_counter() -> float:
+        return now[0]
+
+    def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        now[0] += seconds
+
+    monkeypatch.setattr(eval_agent.time, "perf_counter", fake_perf_counter)
+    monkeypatch.setattr(eval_agent.time, "sleep", fake_sleep)
+
+    attempts = 0
+
+    def respond(request):
+        nonlocal attempts
+        attempts += 1
+        now[0] += 0.02
+        if attempts == 1:
+            return eval_agent.httpx.Response(429, headers={"Retry-After": "0.2"})
+        if attempts == 2:
+            return eval_agent.httpx.Response(429, headers={"Retry-After": "999"})
+        return eval_agent.httpx.Response(200, json={"code": 0, "data": {"id": 88}})
+
+    with eval_agent.httpx.Client(
+        base_url="http://shareo.test",
+        transport=eval_agent.httpx.MockTransport(respond),
+    ) as client:
+        msg_id = eval_agent._send_agent_message(client, "tok", 9, "hello")
+
+    assert msg_id == 88
+    assert sleeps == [1.0, 65.0]
+    # _last_send_started should point to the start of the 3rd (accepted) attempt:
+    # 200.0 + 0.02 + 1.0 + 0.02 + 65.0 = 266.04
+    assert eval_agent._last_send_started == pytest.approx(266.04, abs=1e-6)

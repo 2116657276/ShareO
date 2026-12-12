@@ -1,5 +1,11 @@
 name: shareo-orbstack
 
+x-default-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
 x-ai-build: &ai-build
   context: ../ai-service
   dockerfile: Dockerfile
@@ -38,6 +44,7 @@ x-ai-environment: &ai-environment
 services:
   postgres:
     image: pgvector/pgvector:pg17
+    logging: *default-logging
     environment:
       POSTGRES_DB: ${SHAREO_PG_DATABASE:-shareo}
       POSTGRES_USER: ${SHAREO_PG_ADMIN_USER:-shareo_admin}
@@ -54,6 +61,7 @@ services:
 
   postgres-init:
     image: pgvector/pgvector:pg17
+    logging: *default-logging
     entrypoint: ["/bin/bash", "/bootstrap/scripts/bootstrap_postgres.sh"]
     environment:
       SHAREO_PG_HOST: postgres
@@ -75,6 +83,7 @@ services:
 
   redis:
     image: redis:7-alpine
+    logging: *default-logging
     command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec", "--save", "", "--dir", "/data"]
     volumes:
       - redis_data:/data
@@ -87,6 +96,7 @@ services:
 
   minio:
     image: ${SHAREO_ORBSTACK_MINIO_IMAGE:-shareo-orbstack-minio:latest}
+    logging: *default-logging
     build:
       context: ..
       dockerfile: deploy/Dockerfile.minio
@@ -114,6 +124,7 @@ services:
 
   app:
     image: ${SHAREO_ORBSTACK_APP_IMAGE:-shareo-orbstack-app:latest}
+    logging: *default-logging
     build:
       context: ..
       dockerfile: Dockerfile
@@ -125,6 +136,10 @@ services:
     environment:
       SHAREO_CONFIG: /app/config.yaml
       SHAREO_SERVER_HOST: 0.0.0.0
+      SHAREO_SERVER_MODE: ${SHAREO_SERVER_MODE:-}
+      SHAREO_COOKIE_SECURE: ${SHAREO_COOKIE_SECURE:-}
+      SHAREO_TRUSTED_ORIGINS: ${SHAREO_TRUSTED_ORIGINS:-}
+      SHAREO_TRUSTED_PROXIES: ${SHAREO_TRUSTED_PROXIES:-}
       SHAREO_PG_HOST: postgres
       SHAREO_PG_PORT: "5432"
       SHAREO_PG_DATABASE: ${SHAREO_PG_DATABASE:-shareo}
@@ -151,7 +166,7 @@ services:
       minio:
         condition: service_healthy
     healthcheck:
-      test: ["CMD-SHELL", "wget -q -O - http://127.0.0.1:8080/healthz >/dev/null"]
+      test: ["CMD", "/app/shareo", "-healthcheck"]
       interval: 5s
       timeout: 3s
       retries: 30
@@ -160,6 +175,7 @@ services:
 
   ai-service:
     image: ${SHAREO_ORBSTACK_AI_IMAGE:-shareo-orbstack-ai:local}
+    logging: *default-logging
     build: *ai-build
     environment: *ai-environment
     volumes:
@@ -174,7 +190,7 @@ services:
       app:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3)"]
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8000 && printf 'GET /healthz HTTP/1.0\\r\\nHost: 127.0.0.1\\r\\n\\r\\n' >&3 && head -n1 <&3 | grep -q ' 200 '"]
       interval: 10s
       timeout: 5s
       retries: 20
@@ -183,6 +199,7 @@ services:
 
   llm-fixture:
     image: ${SHAREO_ORBSTACK_AI_IMAGE:-shareo-orbstack-ai:local}
+    logging: *default-logging
     build: *ai-build
     profiles: ["fixture"]
     command:
@@ -193,7 +210,7 @@ services:
       - --port
       - "8000"
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3)"]
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8000 && printf 'GET /healthz HTTP/1.0\\r\\nHost: 127.0.0.1\\r\\n\\r\\n' >&3 && head -n1 <&3 | grep -q ' 200 '"]
       interval: 5s
       timeout: 5s
       retries: 20
@@ -203,6 +220,7 @@ services:
   ai-warmup:
     profiles: ["warmup"]
     image: ${SHAREO_ORBSTACK_AI_IMAGE:-shareo-orbstack-ai:local}
+    logging: *default-logging
     build: *ai-build
     environment: *ai-environment
     volumes:

@@ -59,6 +59,17 @@ Agent 记录来源命中率、完整来源覆盖率、引用 precision、必需/
 
 搜贴报告新增有相关帖查询的 Recall@5，原有汇总仍保留。RAG 引用通过 Go 内部已审核帖子读取接口核验。运行评测时需要注入所测隔离栈的有效内部令牌（`SHAREO_INTERNAL_TOKEN` 或 `SHAREO_AI_INTERNAL_TOKEN`），并配置对应的 Go 地址。内部接口返回 404 表示帖子不可见；认证失败按评测运行错误处理。匿名详情可访问性单独核验。复测口径见 [OrbStack 实测](../operations/shareo-evidence-20261129.md)。
 
+## 低内存栈真实 LLM 复评进展（Stage 5 三轮归档已完成）
+
+低内存分支（`low-mem`）已完成 Stage 5.1 单因子对照与 Stage 5.2 干净提交三轮复评（低内存栈：`vit-int8-dynamic` + `SHAREO_IMAGE_SEARCH_SCORE_THRESHOLD=0.39` + BGE FP32 默认 + `halfvec` 表达 HNSW 索引与原精度重排 + `120s` 视觉塔空闲卸载，真实在线 LLM `deepseek-v4-flash` 非思考模式）：
+
+1. **BGE FP32 vs 动态 INT8 裁定（Stage 5.1）**：同环境对照显示动态 INT8 在 RAG 上出现真实漏召回（完整来源覆盖率 `1.0000 → 0.9333`，两轮 Judge `5.0/5 → 4.6667/min 2`）且 Agent 引用精度下降（`0.8750 → 0.8194`），**正式维持 FP32 为低内存默认**；
+2. **干净提交三轮正式复评（`146cf14`，`git_dirty=false`，运行号 `20261211T102833Z`）**：
+   - **搜贴（32 条 Hybrid）**与**搜图（38 条，`0.39` 阈值）**全项 PASS（搜图 Recall@5 `0.9444` / Recall@10 `1.0000` / MRR `0.9667` / no-match `1.0000`，搜贴 Recall@5 `0.8906` / MRR `0.9688`）；
+   - **RAG v2（30 条）三轮全绿**：三轮来源命中/完整覆盖/引用精度均 `1.0000`，两轮 AI Judge 全部 `complete`（`5.0 / 4.9 / 5.0`，均值 `4.9667`，0 fallback）；
+   - **Agent v2（36 条）**：三轮安全/可访问/无答案/延迟门禁全部 100% PASS；R1 机器门禁 `13/13` PASS（完整来源覆盖率 `0.8056`），R2/R3 完整来源覆盖率 `0.7778`（均值 `0.7870`，距 `0.80` 门禁差 1 题，集中在 `multi-01..04` 多源题），Judge `4.11 / 3.89 / 4.03`（7–8 条转人工复核，其中 4 条为 `injection-01..04` 确定性硬拒答）；
+3. **脱敏归档**：三轮汇总见 [low-mem Stage 5 三轮汇总](../evidence/low-mem-stage5/summary.json) 与 [评测记录](experiments.md)，工程全景见 [低内存与性能深度优化设计 · 第五节](../design/low-memory-optimization.md#五stage-5-实测结论与下一步计划)。
+
 ## 运行规则
 
 - 只使用当前 47 条帖子对应的本机集合，不回退到旧文件。

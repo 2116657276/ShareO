@@ -65,6 +65,18 @@ def load_queries(path: Path) -> list[dict]:
     return queries
 
 
+def _retry_after_seconds(response: httpx.Response) -> float:
+    raw = (response.headers.get("Retry-After") or "").strip()
+    if raw:
+        try:
+            wait_s = float(raw)
+        except ValueError:
+            wait_s = 5.0
+    else:
+        wait_s = 5.0
+    return max(1.0, min(wait_s, 65.0))
+
+
 def evaluate(
     base_url: str,
     queries: list[dict],
@@ -86,11 +98,16 @@ def evaluate(
         for item in queries:
             relevance = relevance_map(item)
             relevant = set(relevance)
-            started = time.perf_counter()
-            response = client.get(
-                "/api/v1/search/images",
-                params={"q": item["query"], "limit": 20},
-            )
+            for _attempt in range(20):
+                started = time.perf_counter()
+                response = client.get(
+                    "/api/v1/search/images",
+                    params={"q": item["query"], "limit": 20},
+                )
+                if response.status_code == 429:
+                    time.sleep(_retry_after_seconds(response))
+                    continue
+                break
             response.raise_for_status()
             elapsed = (time.perf_counter() - started) * 1000
             results = response.json()["data"]["results"]

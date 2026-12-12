@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"net/netip"
 	"net/url"
 	"os"
 	"strconv"
@@ -21,10 +22,13 @@ type Config struct {
 }
 
 type ServerConfig struct {
-	Host           string   `mapstructure:"host"`
-	Port           int      `mapstructure:"port"`
-	Mode           string   `mapstructure:"mode"`
-	TrustedOrigins []string `mapstructure:"trusted_origins"`
+	Host             string   `mapstructure:"host"`
+	Port             int      `mapstructure:"port"`
+	Mode             string   `mapstructure:"mode"`
+	LogLevel         string   `mapstructure:"log_level"`
+	DisableAccessLog bool     `mapstructure:"disable_access_log"`
+	TrustedOrigins   []string `mapstructure:"trusted_origins"`
+	TrustedProxies   []string `mapstructure:"trusted_proxies"`
 }
 
 type DatabaseConfig struct {
@@ -79,6 +83,7 @@ type MinIOConfig struct {
 	SecretKey string `mapstructure:"secret_key"`
 	Bucket    string `mapstructure:"bucket"`
 	UseSSL    bool   `mapstructure:"use_ssl"`
+	R2        bool   `mapstructure:"r2"`
 }
 
 type JWTConfig struct {
@@ -129,15 +134,22 @@ func Load(path string) (*Config, error) {
 //	SHAREO_PG_DATABASE       — PostgreSQL database name
 //	SHAREO_DB_PASSWORD       — database password
 //	SHAREO_JWT_SECRET        — JWT signing secret
-//	SHAREO_MINIO_ACCESS_KEY  — MinIO access key
-//	SHAREO_MINIO_SECRET_KEY  — MinIO secret key
+//	SHAREO_MINIO_ACCESS_KEY  — S3 access key
+//	SHAREO_MINIO_SECRET_KEY  — S3 secret key
+//	SHAREO_R2_ENDPOINT       — R2 S3 endpoint host
+//	SHAREO_R2_BUCKET         — pre-created private R2 bucket
 //	SHAREO_REDIS_PASSWORD    — Redis password
 //	SHAREO_TRUSTED_ORIGINS   — comma-separated exact origins for browser/WS requests
+//	SHAREO_TRUSTED_PROXIES   — comma-separated trusted proxy IPs or CIDRs
 //	SHAREO_SERVER_HOST       — Go HTTP bind host (defaults to 127.0.0.1)
+//	SHAREO_SERVER_MODE       — debug, release, or test
 //	SHAREO_APP_PORT          — Go HTTP listen port
 func applyEnvOverrides(cfg *Config) error {
 	if v := os.Getenv("SHAREO_SERVER_HOST"); v != "" {
 		cfg.Server.Host = v
+	}
+	if v := strings.TrimSpace(os.Getenv("SHAREO_SERVER_MODE")); v != "" {
+		cfg.Server.Mode = strings.ToLower(v)
 	}
 	if v := os.Getenv("SHAREO_APP_PORT"); v != "" {
 		port, err := strconv.Atoi(v)
@@ -169,8 +181,24 @@ func applyEnvOverrides(cfg *Config) error {
 	if v := os.Getenv("SHAREO_DB_TIMEZONE"); v != "" {
 		cfg.Database.Timezone = v
 	}
+	if v := os.Getenv("SHAREO_DB_MAX_OPEN_CONNS"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 || n > 500 {
+			return fmt.Errorf("SHAREO_DB_MAX_OPEN_CONNS must be an integer between 1 and 500")
+		}
+		cfg.Database.MaxOpenConns = n
+	}
 	if v := os.Getenv("SHAREO_JWT_SECRET"); v != "" {
 		cfg.JWT.Secret = v
+	}
+	r2Endpoint, r2Bucket := os.Getenv("SHAREO_R2_ENDPOINT"), os.Getenv("SHAREO_R2_BUCKET")
+	if (r2Endpoint == "") != (r2Bucket == "") {
+		return fmt.Errorf("SHAREO_R2_ENDPOINT and SHAREO_R2_BUCKET must be set together")
+	}
+	if r2Endpoint != "" {
+		cfg.MinIO.Endpoint = r2Endpoint
+		cfg.MinIO.Bucket = r2Bucket
+		cfg.MinIO.R2 = true
 	}
 	if v := os.Getenv("SHAREO_MINIO_ACCESS_KEY"); v != "" {
 		cfg.MinIO.AccessKey = v
@@ -181,10 +209,48 @@ func applyEnvOverrides(cfg *Config) error {
 	if v := os.Getenv("SHAREO_REDIS_PASSWORD"); v != "" {
 		cfg.Redis.Password = v
 	}
-	if v := os.Getenv("SHAREO_TRUSTED_ORIGINS"); v != "" {
-		cfg.Server.TrustedOrigins = strings.Split(v, ",")
+	if v := os.Getenv("SHAREO_REDIS_POOL_SIZE"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 || n > 500 {
+			return fmt.Errorf("SHAREO_REDIS_POOL_SIZE must be an integer between 1 and 500")
+		}
+		cfg.Redis.PoolSize = n
+	}
+	if v := os.Getenv("SHAREO_LOG_LEVEL"); v != "" {
+		cfg.Server.LogLevel = v
+	}
+	if v := os.Getenv("SHAREO_DISABLE_ACCESS_LOG"); v != "" {
+		cfg.Server.DisableAccessLog = strings.EqualFold(v, "true") || v == "1"
+	}
+	if origins := nonEmptyCSV(os.Getenv("SHAREO_TRUSTED_ORIGINS")); len(origins) > 0 {
+		cfg.Server.TrustedOrigins = origins
+	}
+	if proxies := nonEmptyCSV(os.Getenv("SHAREO_TRUSTED_PROXIES")); len(proxies) > 0 {
+		cfg.Server.TrustedProxies = proxies
 	}
 	return nil
+}
+
+func nonEmptyCSV(value string) []string {
+	var values []string
+	for _, entry := range strings.Split(value, ",") {
+		if entry = strings.TrimSpace(entry); entry != "" {
+			values = append(values, entry)
+		}
+	}
+	return values
+}
+
+// ParseTrustedProxy accepts a CIDR or a single IP address as a host prefix.
+func ParseTrustedProxy(value string) (netip.Prefix, error) {
+	value = strings.TrimSpace(value)
+	if prefix, err := netip.ParsePrefix(value); err == nil {
+		return prefix, nil
+	}
+	if addr, err := netip.ParseAddr(value); err == nil && addr.Zone() == "" {
+		return netip.PrefixFrom(addr, addr.BitLen()), nil
+	}
+	return netip.Prefix{}, fmt.Errorf("invalid trusted proxy %q: expected an IP address or CIDR", value)
 }
 
 // Validate checks that required config fields are present and valid.
@@ -195,8 +261,12 @@ func (c *Config) Validate() error {
 	if c.Server.Port <= 0 || c.Server.Port > 65535 {
 		return fmt.Errorf("server.port must be between 1 and 65535, got %d", c.Server.Port)
 	}
-	if c.Server.Mode == "" {
+	switch c.Server.Mode {
+	case "":
 		c.Server.Mode = "debug"
+	case "debug", "release", "test":
+	default:
+		return fmt.Errorf("server.mode must be debug, release, or test, got %q", c.Server.Mode)
 	}
 	for i, origin := range c.Server.TrustedOrigins {
 		origin = strings.TrimRight(strings.TrimSpace(origin), "/")
@@ -209,6 +279,11 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("invalid trusted origin %q", origin)
 		}
 		c.Server.TrustedOrigins[i] = origin
+	}
+	for _, proxy := range c.Server.TrustedProxies {
+		if _, err := ParseTrustedProxy(proxy); err != nil {
+			return fmt.Errorf("server.trusted_proxies: %w", err)
+		}
 	}
 
 	if c.Database.Host == "" {

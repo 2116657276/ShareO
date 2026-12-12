@@ -49,8 +49,11 @@ func (s *SocialService) ToggleLike(userID, postID int64) (bool, error) {
 		return false, ErrPostNotFound
 	}
 	liked, err := s.likeRepo.Toggle(userID, postID)
-	if err == nil && liked {
-		s.notifSvc.Send(post.UserID, userID, model.NotifTypeLike, postID)
+	if err == nil {
+		InvalidateFeedL1Cache()
+		if liked {
+			s.notifSvc.Send(post.UserID, userID, model.NotifTypeLike, postID)
+		}
 	}
 	return liked, err
 }
@@ -67,8 +70,11 @@ func (s *SocialService) ToggleFollow(followerID, followeeID int64) (bool, error)
 		return false, ErrFollowSelf
 	}
 	following, err := s.followRepo.Toggle(followerID, followeeID)
-	if err == nil && following {
-		s.notifSvc.Send(followeeID, followerID, model.NotifTypeFollow, 0)
+	if err == nil {
+		InvalidateConversationCache(followerID)
+		if following {
+			s.notifSvc.Send(followeeID, followerID, model.NotifTypeFollow, 0)
+		}
 	}
 	return following, err
 }
@@ -161,6 +167,7 @@ func (s *SocialService) CreateComment(ctx context.Context, userID int64, req Cre
 	if err := s.commentRepo.Create(comment); err != nil {
 		return nil, err
 	}
+	InvalidateFeedL1Cache()
 	// Notify post owner (only if commenter is not the post owner)
 	s.notifSvc.Send(post.UserID, userID, model.NotifTypeComment, req.PostID)
 	// Notify the replied-to user (for nested replies)
@@ -186,13 +193,20 @@ func (s *SocialService) ToggleCommentLike(userID, commentID int64) (bool, int, e
 	if comment == nil {
 		return false, 0, ErrPostNotFound
 	}
-	return s.commentLikeRepo.Toggle(userID, commentID)
+	liked, count, err := s.commentLikeRepo.Toggle(userID, commentID)
+	if err == nil {
+		InvalidateFeedL1Cache()
+	}
+	return liked, count, err
 }
 
 func (s *SocialService) DeleteComment(userID, commentID int64) error {
 	err := s.commentRepo.SoftDelete(commentID, userID)
 	if errors.Is(err, repository.ErrNotFound) {
 		return errors.New("评论不存在或无权删除")
+	}
+	if err == nil {
+		InvalidateFeedL1Cache()
 	}
 	return err
 }
