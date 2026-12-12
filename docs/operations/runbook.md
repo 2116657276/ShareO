@@ -167,6 +167,14 @@ shareo_lowmem exec -T ai-service python -m app.commands.reconcile_index --apply
 回到原版时在同一 Compose 项目只传基础配置，重建 app/AI 容器，再运行索引对账补齐期间变更。
 短测完使用该项目的 `stop`，保留卷供检查。
 
+### 发布镜像与上线核对
+
+从 `main` 手动运行 [ShareO VPS release](../../.github/workflows/release-vps.yml)，指定图像后端及图像、BGE 模型清单的 SHA-256。工作流构建 Linux amd64 镜像，并上传 `shareo-vps-<commit>` 产物。使用其中的 `release.json` 核对提交、镜像摘要、后端、阈值及模型清单；按 `compose.orbstack.yaml`、`compose.low-memory.yaml`、`compose.r2.yaml`、`compose.release.yaml` 的顺序叠加配置，最后一层固定镜像摘要。环境文件与模型包单独保管。
+
+在 VPS 上使用该部署的项目名和配置文件检查 `docker compose ps --all`。确认 PostgreSQL 初始化退出码为 0、长驻服务健康、实际容器镜像与清单匹配、挂载的两份模型清单哈希一致。Go 的 `/healthz` 从宿主机的回环端口检查。AI 的 `/readyz` 从容器内检查，预期 Redis 和 PostgreSQL 均为 `connected`。若使用私有 HTTPS 代理，用配置的主机名和受信任证书验证首页及 `/healthz`。
+
+2026-12-12 的 VPS 核对覆盖 `82c79cb`。五个服务的镜像匹配发布清单，图像后端为 `vit-int8-onnx`、搜图阈值为 `0.39`，文本编码器为 FP32 BGE。两份已挂载的模型清单哈希匹配。Go、AI 和私有 HTTPS 探针通过。浏览器 WebP 上传和缩略图、搜索、Bot、外部 LLM、R2 读写、负载下的内存峰值与搜索 P95 仍待业务验收。
+
 ### 使用私有 R2 桶
 
 先创建独立的 R2 Standard 私有桶，生成仅限该桶读写的 S3 凭据。将下列变量写入

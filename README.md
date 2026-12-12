@@ -113,7 +113,7 @@ SHAREO_ENABLE_PRIVATE_EVIDENCE=1 python3 scripts/check_docs.py
 - [架构](docs/architecture.md)、[功能矩阵](docs/features.md)、[API 参考](docs/reference/api.md)、[数据模型](docs/reference/data-model.md)。
 - [当前评测规范](docs/eval/README.md)与[运行记录](docs/eval/experiments.md)。
 - [运行手册](docs/operations/runbook.md)、[ADR](docs/adr/)（含 [ADR-010 低内存与性能演进](docs/adr/ADR-010-low-memory-performance-architecture.md)）。
-- [低内存与性能深度优化设计](docs/design/low-memory-optimization.md)：`deploy/vps-low-memory` 分支的分阶段重构蓝图与验收门禁。
+- [低内存与性能深度优化设计](docs/design/low-memory-optimization.md)：低内存部署的分阶段重构方案与验收门禁。
 - [MIT License](LICENSE)：项目开源许可。
 
 历史过程由 Git 提交记录追溯；当前文档只保留稳定设计、当前状态和可复核证据。
