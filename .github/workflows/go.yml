@@ -5,6 +5,29 @@ on: [push, pull_request]
 jobs:
   check:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: ci_postgres_password
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -14,4 +37,22 @@ jobs:
       - run: gofmt -l . | tee /dev/stderr | grep -q . && exit 1 || true
       - run: go vet ./...
       - run: go test -race -count=1 ./...
+      - name: Bootstrap PostgreSQL (idempotent 2x)
+        env:
+          SHAREO_PG_HOST: 127.0.0.1
+          SHAREO_PG_PORT: "5432"
+          SHAREO_PG_DATABASE: shareo_ci_test
+          SHAREO_PG_ADMIN_USER: postgres
+          SHAREO_PG_ADMIN_PASSWORD: ci_postgres_password
+          SHAREO_DB_PASSWORD: ci_app_password
+          SHAREO_AI_DB_PASSWORD: ci_ai_password
+        run: |
+          command -v psql >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install -y postgresql-client)
+          bash scripts/bootstrap_postgres.sh
+          bash scripts/bootstrap_postgres.sh
+      - name: Run Go integration tests
+        env:
+          SHAREO_TEST_POSTGRES_DSN: postgresql://postgres:ci_postgres_password@127.0.0.1:5432/shareo_ci_test?sslmode=disable
+          SHAREO_TEST_REDIS_URL: redis://127.0.0.1:6379/0
+        run: go test -race -count=1 -tags=integration ./...
       - run: bash -n start.sh && find scripts deploy -type f -name '*.sh' -exec bash -n {} +

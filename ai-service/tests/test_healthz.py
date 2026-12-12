@@ -1,7 +1,8 @@
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
+from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
 from app import main
@@ -19,6 +20,68 @@ async def test_healthz():
         data = resp.json()
         assert data["status"] == "ok"
         assert data["service"] == "shareo-ai"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text_artifact_dir", ["", "/text-artifacts"])
+async def test_lifespan_stops_work_before_closing_dependencies(monkeypatch, text_artifact_dir):
+    shutdown = []
+
+    def record_step(name):
+        return AsyncMock(side_effect=lambda: shutdown.append(name))
+
+    runtime = SimpleNamespace(start=AsyncMock(), stop=record_step("runtime.stop"))
+    scheduler = SimpleNamespace(drain=record_step("scheduler.drain"))
+    database = SimpleNamespace(open=AsyncMock(), close=record_step("database.close"))
+    llm = SimpleNamespace(close=record_step("llm.close"))
+    agent = SimpleNamespace(http=SimpleNamespace(aclose=record_step("agent.http.aclose")))
+
+    verify_text_artifacts = Mock()
+    monkeypatch.setattr(main.text_embedder, "verify_artifacts", verify_text_artifacts)
+    monkeypatch.setattr(main.settings, "text_artifact_dir", text_artifact_dir)
+    monkeypatch.setattr(main.settings, "image_backend", "torch")
+    monkeypatch.setattr(main.settings, "embedding_warmup", False)
+    monkeypatch.setattr(main, "WorkerRuntime", lambda *args, **kwargs: runtime)
+    monkeypatch.setattr(main, "inference_scheduler", scheduler)
+    monkeypatch.setattr(main, "vector_database", database)
+    monkeypatch.setattr(main.vector_store, "ensure_collection", AsyncMock())
+    monkeypatch.setattr(main.text_vector_store, "ensure_collection", AsyncMock())
+    monkeypatch.setattr(main, "llm_provider", llm)
+    monkeypatch.setattr(main, "agent_tool_runtime", agent)
+    monkeypatch.setattr(main, "rag_pipeline", SimpleNamespace())
+
+    async with main.lifespan(FastAPI()):
+        if text_artifact_dir:
+            verify_text_artifacts.assert_called_once_with()
+        else:
+            verify_text_artifacts.assert_not_called()
+        runtime.start.assert_awaited_once()
+        assert shutdown == []
+
+    assert shutdown == [
+        "runtime.stop",
+        "scheduler.drain",
+        "llm.close",
+        "agent.http.aclose",
+        "database.close",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_lifespan_refuses_invalid_text_artifacts(monkeypatch, tmp_path):
+    monkeypatch.setattr(main.settings, "image_backend", "torch")
+    monkeypatch.setattr(main.settings, "text_artifact_dir", str(tmp_path))
+    monkeypatch.setattr(
+        main, "text_embedder", main.TextEmbedder(artifact_dir=str(tmp_path), cache_dir="")
+    )
+    open_database = AsyncMock()
+    monkeypatch.setattr(main.vector_database, "open", open_database)
+
+    with pytest.raises(FileNotFoundError, match="ONNX bundle not found"):
+        async with main.lifespan(FastAPI()):
+            pytest.fail("startup succeeded with a missing text model")
+
+    open_database.assert_not_awaited()
 
 
 @pytest.mark.asyncio

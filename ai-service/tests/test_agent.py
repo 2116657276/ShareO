@@ -194,6 +194,41 @@ async def test_image_search_observation_exposes_citation_chunk_id():
 
 
 @pytest.mark.asyncio
+async def test_agent_search_tools_skip_internal_read_when_no_candidates():
+    class Embedder:
+        def embed_query(self, query):
+            return [1.0, 0.0]
+
+        def encode_text(self, query):
+            return [1.0, 0.0]
+
+    class EmptyVectorStore:
+        async def search(self, vector, limit):
+            return []
+
+    class FailOnHTTP:
+        async def request(self, method, url, **kwargs):
+            raise AssertionError(f"unexpected HTTP call on empty candidates: {method} {url}")
+
+    runtime = AgentToolRuntime(
+        FailOnHTTP(),
+        text_embedder=Embedder(),
+        text_vector_store=EmptyVectorStore(),
+        image_embedder=Embedder(),
+        image_vector_store=EmptyVectorStore(),
+        go_base_url="http://go",
+        internal_token="token",
+    )
+    for tool_name in ("semantic_search_posts", "search_images"):
+        result = await runtime.execute(tool_name, {"query": "不存在的主题", "limit": 3})
+        assert result.status == "no_result"
+        assert result.result_count == 0
+        assert result.output == {"items": []}
+        assert result.citations == []
+        assert result.timings["visibility_ms"] == 0.0
+
+
+@pytest.mark.asyncio
 async def test_agent_timeout_returns_controlled_no_answer(monkeypatch):
     class SlowProvider(FakeProvider):
         async def complete(self, messages, tools=None, tool_choice=None):

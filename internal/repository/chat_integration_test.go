@@ -104,7 +104,7 @@ func TestLightweightBaselineSchema(t *testing.T) {
 	expected := []string{
 		"bot_replies", "bot_task_outbox", "comment_likes", "comments", "conversation_members",
 		"conversations", "favorites", "follows", "likes", "messages", "notifications", "post_images",
-		"posts", "system_logs", "upload_artifacts", "users",
+		"posts", "r2_usage", "system_logs", "upload_artifacts", "upload_cleanup_tasks", "users",
 	}
 	tableRows, err := selectRows[tableNameRow](ctx, db, `SELECT table_name FROM information_schema.tables
 		WHERE table_schema = 'public' AND table_type = 'BASE TABLE'`)
@@ -444,5 +444,73 @@ func TestChatRepositoryIntegration(t *testing.T) {
 	}
 	if fkCount.Count != 4 {
 		t.Fatalf("baseline chat constraints=%d", fkCount.Count)
+	}
+}
+
+func TestMaterializedUnreadConsistencyAndDeadlockFreedom(t *testing.T) {
+	db := openChatIntegrationDB(t)
+	ctx := context.Background()
+	repo := NewChatRepo(db)
+
+	alice := insertIntegrationUser(t, ctx, db, model.User{Username: fmt.Sprintf("u_mat_a_%d", time.Now().UnixNano()), PasswordHash: "x", Status: 1})
+	bob := insertIntegrationUser(t, ctx, db, model.User{Username: fmt.Sprintf("u_mat_b_%d", time.Now().UnixNano()), PasswordHash: "x", Status: 1})
+	conv, err := repo.EnsureDM(ctx, alice.ID, bob.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Concurrent bidirectional sends + MarkRead under global lock order (must not deadlock or drift).
+	var wg sync.WaitGroup
+	errs := make(chan error, 40)
+	for i := 0; i < 10; i++ {
+		wg.Add(2)
+		go func(n int) {
+			defer wg.Done()
+			msg := &model.Message{ConversationID: conv.ID, SenderID: alice.ID, Content: fmt.Sprintf("a-%d", n)}
+			if err := repo.CreateMessage(ctx, msg); err != nil {
+				errs <- err
+				return
+			}
+			_ = repo.UpdateReadMarker(ctx, conv.ID, bob.ID, msg.ID)
+		}(i)
+		go func(n int) {
+			defer wg.Done()
+			msg := &model.Message{ConversationID: conv.ID, SenderID: bob.ID, Content: fmt.Sprintf("b-%d", n)}
+			if err := repo.CreateMessage(ctx, msg); err != nil {
+				errs <- err
+				return
+			}
+			_ = repo.UpdateReadMarker(ctx, conv.ID, alice.ID, msg.ID)
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent chat op failed: %v", err)
+	}
+
+	// Shadow verification: materialized unread_count must match authoritative COUNT(*) with 0 drift.
+	drifts, err := repo.VerifyMaterializedUnread(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(drifts) != 0 {
+		t.Fatalf("materialized unread drift detected: %+v", drifts)
+	}
+
+	// Verify rollback toggle SHAREO_USE_MATERIALIZED_UNREAD=false returns identical count.
+	matUnread, err := repo.GetUnreadCount(ctx, alice.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SHAREO_USE_MATERIALIZED_UNREAD", "false")
+	ReloadMaterializedUnreadConfig()
+	t.Cleanup(ReloadMaterializedUnreadConfig)
+	legacyUnread, err := repo.GetUnreadCount(ctx, alice.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if matUnread != legacyUnread {
+		t.Fatalf("materialized=%d != legacy=%d", matUnread, legacyUnread)
 	}
 }

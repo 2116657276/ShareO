@@ -55,6 +55,16 @@ func (b *AIBridge) Notify() {
 	}
 }
 
+type botOutboxCleanupRepository interface {
+	CleanupTerminalBotOutbox(ctx context.Context, olderThan time.Time, limit int) (int64, error)
+}
+
+const (
+	botOutboxRetentionPeriod   = 7 * 24 * time.Hour
+	botOutboxCleanupInterval   = 1 * time.Hour
+	botOutboxCleanupBatchLimit = 200
+)
+
 // Start replays pending tasks immediately and then polls at a low frequency.
 // The application intentionally runs one bridge per Go process, matching the
 // single-worker runtime boundary documented for this project.
@@ -66,8 +76,10 @@ func (b *AIBridge) Start(ctx context.Context) <-chan struct{} {
 		go func() {
 			defer close(b.stopped)
 			b.publishPending(ctx)
-			ticker := time.NewTicker(2 * time.Second)
+			ticker := time.NewTicker(12 * time.Second)
 			defer ticker.Stop()
+			cleanupTicker := time.NewTicker(botOutboxCleanupInterval)
+			defer cleanupTicker.Stop()
 			for {
 				select {
 				case <-ctx.Done():
@@ -76,11 +88,32 @@ func (b *AIBridge) Start(ctx context.Context) <-chan struct{} {
 					b.publishPending(ctx)
 				case <-ticker.C:
 					b.publishPending(ctx)
+				case <-cleanupTicker.C:
+					b.cleanupTerminalOutbox(ctx)
 				}
 			}
 		}()
 	})
 	return b.stopped
+}
+
+func (b *AIBridge) cleanupTerminalOutbox(ctx context.Context) {
+	cleaner, ok := b.outbox.(botOutboxCleanupRepository)
+	if !ok {
+		return
+	}
+	cleanCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	deleted, err := cleaner.CleanupTerminalBotOutbox(cleanCtx, time.Now().Add(-botOutboxRetentionPeriod), botOutboxCleanupBatchLimit)
+	if err != nil {
+		if ctx.Err() == nil {
+			slog.Warn("bot outbox cleanup failed", "err", err)
+		}
+		return
+	}
+	if deleted > 0 {
+		slog.Info("bot outbox terminal rows pruned", "deleted", deleted)
+	}
 }
 
 func (b *AIBridge) publishPending(ctx context.Context) {

@@ -105,9 +105,7 @@ def build_manifest(source_only: bool = False) -> dict[str, Any]:
     excluded_prefixes = SOURCE_ONLY_EXCLUDED_PREFIXES if source_only else ()
     diff_args = ["git", "diff", "--no-ext-diff", "--binary"]
     if source_only:
-        diff_args.extend(
-            [f":(exclude){prefix}**" for prefix in SOURCE_ONLY_EXCLUDED_PREFIXES]
-        )
+        diff_args.extend([f":(exclude){prefix}**" for prefix in SOURCE_ONLY_EXCLUDED_PREFIXES])
     diff = subprocess.run(
         diff_args,
         cwd=ROOT,

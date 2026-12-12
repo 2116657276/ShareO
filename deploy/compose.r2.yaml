@@ -1,0 +1,15 @@
+# Apply after compose.orbstack.yaml. Use a pre-created private R2 bucket.
+# Pass the private R2 env file as the last --env-file. Its scoped S3 keys
+# override SHAREO_MINIO_ACCESS_KEY and SHAREO_MINIO_SECRET_KEY from the base env file.
+services:
+  minio: !reset null
+  app:
+    depends_on:
+      minio: !reset null
+    environment:
+      # Host name from the S3 endpoint, without https:// or a bucket path.
+      SHAREO_R2_ENDPOINT: ${SHAREO_R2_ENDPOINT:?set the R2 S3 endpoint host}
+      SHAREO_R2_BUCKET: ${SHAREO_R2_BUCKET:?set the private R2 bucket name}
+
+volumes:
+  minio_data: !reset null

@@ -3,26 +3,32 @@ package main
 import (
 	"context"
 	"errors"
+	"flag"
 	"fmt"
 	"html/template"
+	"io/fs"
 	"log"
 	"log/slog"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"regexp"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
+	_ "time/tzdata"
 
 	"github.com/zhoujianlin/ShareO/internal/config"
 	"github.com/zhoujianlin/ShareO/internal/middleware"
 	"github.com/zhoujianlin/ShareO/internal/pkg/jwt"
+	"github.com/zhoujianlin/ShareO/internal/pkg/queue"
 	"github.com/zhoujianlin/ShareO/internal/pkg/upload"
 	"github.com/zhoujianlin/ShareO/internal/repository"
 	"github.com/zhoujianlin/ShareO/internal/router"
+	"github.com/zhoujianlin/ShareO/internal/service"
+	"github.com/zhoujianlin/ShareO/web"
 )
 
 var (
@@ -31,30 +37,56 @@ var (
 )
 
 type uploadArtifactCleaner interface {
-	DeleteExpiredUnbound(context.Context, time.Time, int) ([]string, error)
+	EnqueueExpiredUnbound(context.Context, time.Time, int) (int, error)
+	ClaimPendingCleanupTasks(context.Context, time.Time, int) ([]repository.UploadCleanupTask, error)
+	CompleteCleanupTask(context.Context, int64) error
+	FailCleanupTask(context.Context, int64, time.Time, string) error
 }
 
-type uploadObjectRemover func(context.Context, []string) error
+type uploadObjectRemover func(context.Context, string) error
 
 func cleanupExpiredUploadArtifacts(ctx context.Context, cleaner uploadArtifactCleaner, remove uploadObjectRemover) error {
-	keys, err := cleaner.DeleteExpiredUnbound(ctx, time.Now(), 200)
+	now := time.Now()
+	if _, err := cleaner.EnqueueExpiredUnbound(ctx, now, 200); err != nil {
+		return err
+	}
+	tasks, err := cleaner.ClaimPendingCleanupTasks(ctx, now, 200)
 	if err != nil {
 		return err
 	}
-	if len(keys) == 0 {
-		return nil
+	var firstErr error
+	for _, task := range tasks {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err := remove(ctx, task.ObjectKey); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			nextRetry := time.Now().Add(repository.CleanupRetryDelay(task.Attempts))
+			if failErr := cleaner.FailCleanupTask(ctx, task.ID, nextRetry, err.Error()); failErr != nil {
+				slog.Warn("failed to record upload cleanup retry", "task_id", task.ID, "key", task.ObjectKey, "err", failErr)
+			}
+			continue
+		}
+		if err := cleaner.CompleteCleanupTask(ctx, task.ID); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			slog.Warn("failed to complete upload cleanup task", "task_id", task.ID, "key", task.ObjectKey, "err", err)
+		}
 	}
-	return remove(ctx, keys)
+	return firstErr
 }
 
 func runUploadArtifactCleanup(ctx context.Context, cleaner uploadArtifactCleaner) {
 	cleanup := func() {
-		if err := cleanupExpiredUploadArtifacts(ctx, cleaner, upload.RemoveObjects); err != nil {
+		if err := cleanupExpiredUploadArtifacts(ctx, cleaner, upload.RemoveObject); err != nil {
 			slog.Warn("upload artifact cleanup failed", "err", err)
 		}
 	}
 	cleanup()
-	ticker := time.NewTicker(30 * time.Minute)
+	ticker := time.NewTicker(10 * time.Minute)
 	defer ticker.Stop()
 	for {
 		select {
@@ -66,7 +98,61 @@ func runUploadArtifactCleanup(ctx context.Context, cleaner uploadArtifactCleaner
 	}
 }
 
+func runHealthcheck(targetURL string) error {
+	if targetURL == "" {
+		port := strings.TrimSpace(os.Getenv("SHAREO_APP_PORT"))
+		if port == "" {
+			port = strings.TrimSpace(os.Getenv("SHAREO_SERVER_PORT"))
+		}
+		if port == "" {
+			port = "8080"
+		}
+		targetURL = fmt.Sprintf("http://127.0.0.1:%s/healthz", port)
+	}
+	client := &http.Client{Timeout: 3 * time.Second}
+	resp, err := client.Get(targetURL)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("unexpected healthcheck status: %d", resp.StatusCode)
+	}
+	return nil
+}
+
+func loadEmbeddedTemplates(funcs template.FuncMap) (*template.Template, error) {
+	var paths []string
+	err := fs.WalkDir(web.Assets, "templates", func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !d.IsDir() && strings.HasSuffix(p, ".html") {
+			paths = append(paths, p)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if len(paths) == 0 {
+		return nil, errors.New("no embedded templates found in web/templates")
+	}
+	return template.New("").Funcs(funcs).ParseFS(web.Assets, paths...)
+}
+
 func main() {
+	healthcheck := flag.Bool("healthcheck", false, "probe local /healthz endpoint and exit")
+	healthcheckURL := flag.String("healthcheck-url", "", "optional URL for -healthcheck")
+	flag.Parse()
+	if *healthcheck {
+		if err := runHealthcheck(*healthcheckURL); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
+
 	// Load config
 	configPath := os.Getenv("SHAREO_CONFIG")
 	if configPath == "" {
@@ -76,14 +162,29 @@ func main() {
 	if err != nil {
 		log.Fatalf("Failed to load config: %v", err)
 	}
+	if err := middleware.SetTrustedProxies(cfg.Server.TrustedProxies); err != nil {
+		log.Fatalf("Failed to configure trusted proxies: %v", err)
+	}
 
+	logLevel := slog.LevelInfo
+	switch cfg.Server.LogLevel {
+	case "debug", "DEBUG":
+		logLevel = slog.LevelDebug
+	case "warn", "WARN":
+		logLevel = slog.LevelWarn
+	case "error", "ERROR":
+		logLevel = slog.LevelError
+	}
 	var slogHandler slog.Handler
 	if cfg.Server.Mode == "release" {
-		slogHandler = slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo})
+		slogHandler = slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: logLevel})
 	} else {
-		slogHandler = slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelDebug})
+		slogHandler = slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: logLevel})
 	}
 	slog.SetDefault(slog.New(slogHandler))
+	if cfg.Server.DisableAccessLog && os.Getenv("SHAREO_DISABLE_ACCESS_LOG") == "" {
+		_ = os.Setenv("SHAREO_DISABLE_ACCESS_LOG", "true")
+	}
 
 	// The server owns the pool until handlers and workers have stopped.
 	if err := initWithRetry("PostgreSQL", func() error {
@@ -104,9 +205,9 @@ func main() {
 		log.Fatalf("Failed to init Redis: %v", err)
 	}
 
-	// Init MinIO
-	if err := initWithRetry("MinIO", func() error { return upload.Init(cfg.MinIO) }); err != nil {
-		log.Fatalf("Failed to init MinIO: %v", err)
+	// Init object storage
+	if err := initWithRetry("object storage", func() error { return upload.Init(cfg.MinIO, pool) }); err != nil {
+		log.Fatalf("Failed to init object storage: %v", err)
 	}
 	appCtx, cancelApp := context.WithCancel(context.Background())
 	defer cancelApp()
@@ -115,6 +216,13 @@ func main() {
 		defer close(cleanupStopped)
 		runUploadArtifactCleanup(appCtx, repository.NewUploadArtifactRepo())
 	}()
+	streamTrimStopped := make(chan struct{})
+	go func() {
+		defer close(streamTrimStopped)
+		runStreamTrimMaintenance(appCtx, queue.New(repository.RDB))
+	}()
+	authRevokeStopped := repository.StartAuthRevokeSubscriber(appCtx)
+	viewFlushStopped := service.StartViewAggregatorLoop(appCtx)
 
 	// Init JWT
 	jwt.Init(cfg.JWT.Secret, cfg.JWT.ExpireHours)
@@ -148,17 +256,9 @@ func main() {
 		},
 	}
 
-	// Collect all HTML templates (Go filepath.Glob does not support **).
-	rootFiles, _ := filepath.Glob("web/templates/*.html")
-	subFiles, _ := filepath.Glob("web/templates/*/*.html")
-	allTemplates := append(rootFiles, subFiles...)
-	if len(allTemplates) == 0 {
-		log.Fatal("no templates found in web/templates/ — check working directory")
-	}
-
-	templates, err := template.New("").Funcs(templateFuncs).ParseFiles(allTemplates...)
+	templates, err := loadEmbeddedTemplates(templateFuncs)
 	if err != nil {
-		log.Fatalf("Failed to load templates: %v", err)
+		log.Fatalf("Failed to load embedded templates: %v", err)
 	}
 	r, routerShutdown := router.SetupRouterWithLifecycle(appCtx, cfg.Server.Mode, templates, cfg.Server.TrustedOrigins...)
 	protectedHandler, err := middleware.CrossOriginProtection(r, cfg.Server.TrustedOrigins)
@@ -168,7 +268,7 @@ func main() {
 
 	addr := net.JoinHostPort(cfg.Server.Host, strconv.Itoa(cfg.Server.Port))
 	slog.Info("ShareO server starting", "addr", addr, "mode", cfg.Server.Mode)
-	slog.Info("MinIO bucket configured", "bucket", cfg.MinIO.Bucket)
+	slog.Info("Object storage bucket configured", "bucket", cfg.MinIO.Bucket)
 
 	// Print helpful startup info
 	fmt.Println()
@@ -215,6 +315,9 @@ func main() {
 	routerShutdown()
 	cancelApp()
 	<-cleanupStopped
+	<-streamTrimStopped
+	<-authRevokeStopped
+	<-viewFlushStopped
 	if pprofSrv != nil {
 		if err := pprofSrv.Shutdown(ctx); err != nil {
 			slog.Error("pprof shutdown failed", "err", err)
@@ -232,6 +335,29 @@ func main() {
 	slog.Info("server exited", "elapsed_ms", float64(time.Since(started))/float64(time.Millisecond))
 	if failed {
 		os.Exit(1)
+	}
+}
+
+func runStreamTrimMaintenance(ctx context.Context, q *queue.Queue) {
+	if q == nil {
+		return
+	}
+	trim := func() {
+		trimCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		if err := q.TrimManagedStreams(trimCtx); err != nil && ctx.Err() == nil {
+			slog.Warn("redis stream trim failed", "err", err)
+		}
+	}
+	ticker := time.NewTicker(5 * time.Minute)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			trim()
+		}
 	}
 }
 

@@ -4,27 +4,126 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
+	"sync"
 	"time"
 
 	"github.com/zhoujianlin/ShareO/internal/model"
 	"github.com/zhoujianlin/ShareO/internal/repository"
+	"golang.org/x/sync/singleflight"
 )
 
+const (
+	feedL1TTL          = 30 * time.Second
+	feedL1MaxPages     = 64
+	feedL1MaxCachePage = 5
+)
+
+type feedPageCacheEntry struct {
+	posts     []model.Post
+	total     int64
+	expiresAt time.Time
+}
+
+type feedL1Cache struct {
+	mu      sync.RWMutex
+	gen     uint64
+	entries map[string]feedPageCacheEntry
+	sf      singleflight.Group
+}
+
+var defaultFeedL1 = &feedL1Cache{
+	entries: make(map[string]feedPageCacheEntry, 16),
+}
+
+func (c *feedL1Cache) get(key string, now time.Time) ([]model.Post, int64, bool) {
+	c.mu.RLock()
+	entry, ok := c.entries[key]
+	c.mu.RUnlock()
+	if !ok || !entry.expiresAt.After(now) {
+		return nil, 0, false
+	}
+	return cloneFeedPosts(entry.posts), entry.total, true
+}
+
+func (c *feedL1Cache) generation() uint64 {
+	c.mu.RLock()
+	g := c.gen
+	c.mu.RUnlock()
+	return g
+}
+
+func (c *feedL1Cache) setIfUnchanged(expectedGen uint64, key string, posts []model.Post, total int64, now time.Time) {
+	c.mu.Lock()
+	if c.gen != expectedGen {
+		c.mu.Unlock()
+		return
+	}
+	if len(c.entries) >= feedL1MaxPages {
+		// Evict expired or clear to stay strictly bounded.
+		for k, v := range c.entries {
+			if !v.expiresAt.After(now) {
+				delete(c.entries, k)
+			}
+		}
+		if len(c.entries) >= feedL1MaxPages {
+			c.entries = make(map[string]feedPageCacheEntry, 16)
+		}
+	}
+	c.entries[key] = feedPageCacheEntry{
+		posts:     cloneFeedPosts(posts),
+		total:     total,
+		expiresAt: now.Add(feedL1TTL),
+	}
+	c.mu.Unlock()
+}
+
+func (c *feedL1Cache) invalidateAll() {
+	c.mu.Lock()
+	c.gen++
+	c.entries = make(map[string]feedPageCacheEntry, 16)
+	c.mu.Unlock()
+}
+
+// cloneFeedPosts shallow-copies the posts slice and each FeaturedComment struct
+// so per-user IsLiked mutations never race on shared cached objects.
+func cloneFeedPosts(src []model.Post) []model.Post {
+	if len(src) == 0 {
+		return []model.Post{}
+	}
+	dst := make([]model.Post, len(src))
+	copy(dst, src)
+	for i := range dst {
+		if dst[i].FeaturedComment != nil {
+			fc := *dst[i].FeaturedComment
+			dst[i].FeaturedComment = &fc
+		}
+	}
+	return dst
+}
+
+// InvalidateFeedL1Cache clears the in-process public feed page cache.
+func InvalidateFeedL1Cache() {
+	defaultFeedL1.invalidateAll()
+}
+
 type FeedService struct {
-	postRepo    *repository.PostRepo
-	likeRepo    *repository.LikeRepo
-	commentRepo *repository.CommentRepo
-	search      *hybridPostSearch
+	postRepo        *repository.PostRepo
+	likeRepo        *repository.LikeRepo
+	commentRepo     *repository.CommentRepo
+	commentLikeRepo *repository.CommentLikeRepo
+	search          *hybridPostSearch
 }
 
 func NewFeedService() *FeedService {
 	postRepo := repository.NewPostRepo()
 	return &FeedService{
-		postRepo:    postRepo,
-		likeRepo:    repository.NewLikeRepo(),
-		commentRepo: repository.NewCommentRepo(),
-		search:      newHybridPostSearch(postRepo),
+		postRepo:        postRepo,
+		likeRepo:        repository.NewLikeRepo(),
+		commentRepo:     repository.NewCommentRepo(),
+		commentLikeRepo: repository.NewCommentLikeRepo(),
+		search:          newHybridPostSearch(postRepo),
 	}
 }
 
@@ -46,19 +145,40 @@ func (s *FeedService) GetFeed(req FeedReq, currentUserID int64) ([]model.Post, i
 		req.Sort = model.SortLatest
 	}
 
-	// Try Redis cache for first page of latest feed (hot feed always fresh)
-	if req.Page == 1 && req.Sort == model.SortLatest && req.UserID == nil {
-		cached, cachedTotal, ok := s.getCachedFeed()
-		if ok && len(cached) >= req.PageSize {
-			// Slice to requested page_size
-			result := cached
-			if len(result) > req.PageSize {
-				result = result[:req.PageSize]
-			}
-			s.fillUserInteraction(result, currentUserID)
-			s.fillFeaturedComments(result, currentUserID)
-			return result, cachedTotal, nil
+	// Process-local whole-page + featured-comment L1 cache with singleflight for
+	// public feed pages (latest & hot, pages 1..5).
+	if req.UserID == nil && req.Page <= feedL1MaxCachePage && (req.Sort == model.SortLatest || req.Sort == model.SortHot) {
+		cacheKey := fmt.Sprintf("feed:%s:%d:%d", req.Sort, req.Page, req.PageSize)
+		now := time.Now()
+		if cached, total, ok := defaultFeedL1.get(cacheKey, now); ok {
+			s.fillUserInteraction(cached, currentUserID)
+			s.fillFeaturedCommentLikes(cached, currentUserID)
+			return cached, total, nil
 		}
+		type sfResult struct {
+			posts []model.Post
+			total int64
+		}
+		v, err, _ := defaultFeedL1.sf.Do(cacheKey, func() (any, error) {
+			if cached, total, ok := defaultFeedL1.get(cacheKey, time.Now()); ok {
+				return sfResult{posts: cached, total: total}, nil
+			}
+			gen := defaultFeedL1.generation()
+			posts, total, err := s.loadPublicFeedPage(req)
+			if err != nil {
+				return nil, err
+			}
+			defaultFeedL1.setIfUnchanged(gen, cacheKey, posts, total, time.Now())
+			return sfResult{posts: posts, total: total}, nil
+		})
+		if err != nil {
+			return nil, 0, err
+		}
+		res := v.(sfResult)
+		posts := cloneFeedPosts(res.posts)
+		s.fillUserInteraction(posts, currentUserID)
+		s.fillFeaturedCommentLikes(posts, currentUserID)
+		return posts, res.total, nil
 	}
 
 	q := repository.FeedQuery{
@@ -75,12 +195,39 @@ func (s *FeedService) GetFeed(req FeedReq, currentUserID int64) ([]model.Post, i
 
 	s.fillUserInteraction(posts, currentUserID)
 	s.fillFeaturedComments(posts, currentUserID)
+	return posts, total, nil
+}
 
-	// Cache first page of latest feed (store page_size=20 worth + total)
+// loadPublicFeedPage loads a public feed page (anonymous base + featured comments)
+// using Redis ID cache for latest page 1 when available, falling back to PostgreSQL.
+func (s *FeedService) loadPublicFeedPage(req FeedReq) ([]model.Post, int64, error) {
+	if req.Page == 1 && req.Sort == model.SortLatest && req.UserID == nil {
+		cached, cachedTotal, ok := s.getCachedFeed()
+		if ok && (len(cached) >= req.PageSize || int64(len(cached)) == cachedTotal) {
+			result := cached
+			if len(result) > req.PageSize {
+				result = result[:req.PageSize]
+			}
+			s.fillFeaturedComments(result, 0)
+			return result, cachedTotal, nil
+		}
+	}
+
+	q := repository.FeedQuery{
+		UserID:   req.UserID,
+		Sort:     req.Sort,
+		Page:     req.Page,
+		PageSize: req.PageSize,
+	}
+	posts, total, err := s.postRepo.Feed(q)
+	if err != nil {
+		return nil, 0, err
+	}
+	s.fillFeaturedComments(posts, 0)
+
 	if req.Page == 1 && req.Sort == model.SortLatest && req.UserID == nil {
 		s.cacheFeed(posts, total)
 	}
-
 	return posts, total, nil
 }
 
@@ -147,6 +294,31 @@ func (s *FeedService) fillFeaturedComments(posts []model.Post, userID int64) {
 	}
 }
 
+func (s *FeedService) fillFeaturedCommentLikes(posts []model.Post, userID int64) {
+	if userID <= 0 || len(posts) == 0 {
+		return
+	}
+	featuredIDs := make([]int64, 0, len(posts))
+	for i := range posts {
+		if posts[i].FeaturedComment != nil {
+			featuredIDs = append(featuredIDs, posts[i].FeaturedComment.ID)
+		}
+	}
+	if len(featuredIDs) == 0 {
+		return
+	}
+	likeRepo := s.commentLikeRepo
+	if likeRepo == nil {
+		likeRepo = repository.NewCommentLikeRepo()
+	}
+	liked := likeRepo.GetUserLikedCommentIDs(userID, featuredIDs)
+	for i := range posts {
+		if posts[i].FeaturedComment != nil {
+			posts[i].FeaturedComment.IsLiked = liked[posts[i].FeaturedComment.ID]
+		}
+	}
+}
+
 // cachedFeedData stores only post IDs and total count — not full Post objects.
 // This reduces Redis memory pressure and ensures user data (avatars, usernames) is always fresh.
 type cachedFeedData struct {
@@ -172,10 +344,10 @@ func (s *FeedService) cacheFeed(posts []model.Post, total int64) {
 }
 
 func (s *FeedService) InvalidateCache() {
-	if repository.RDB == nil {
-		return
+	if repository.RDB != nil {
+		repository.RDB.Del(context.Background(), "feed:latest:page1")
 	}
-	repository.RDB.Del(context.Background(), "feed:latest:page1")
+	InvalidateFeedL1Cache()
 }
 
 func (s *FeedService) getCachedFeed() ([]model.Post, int64, bool) {

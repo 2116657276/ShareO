@@ -1,0 +1,7 @@
+ARG POSTGRES_IMAGE=pgvector/pgvector:pg17
+FROM ${POSTGRES_IMAGE}
+
+COPY scripts/bootstrap_postgres.sh /bootstrap/scripts/bootstrap_postgres.sh
+COPY migrations/postgres /bootstrap/migrations/postgres
+
+ENTRYPOINT ["/bin/bash", "/bootstrap/scripts/bootstrap_postgres.sh"]

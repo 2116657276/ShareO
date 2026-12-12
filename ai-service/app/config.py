@@ -1,3 +1,5 @@
+from typing import Literal
+
 from pydantic_settings import BaseSettings
 from pydantic import model_validator
 from urllib.parse import quote, urlsplit, urlunsplit
@@ -12,6 +14,9 @@ class Settings(BaseSettings):
     db_password: str = ""
     internal_token: str = ""  # X-Internal-Token for Go ↔ Python communication
     go_base_url: str = "http://127.0.0.1:8080"
+    low_memory: bool = False
+    image_backend: Literal["torch", "rn50-onnx", "vit-int8-onnx"] = "torch"
+    image_artifact_dir: str = ""
     embedding_model: str = "OFA-Sys/chinese-clip-vit-base-patch16"
     embedding_revision: str = "36e679e65c2a2fead755ae21162091293ad37834"
     model_cache_dir: str = ""
@@ -21,8 +26,11 @@ class Settings(BaseSettings):
     embedding_warmup: bool = True
     image_collection: str = "images"
     text_embedding_model: str = "BAAI/bge-small-zh-v1.5"
+    text_artifact_dir: str = ""
     text_model_cache_dir: str = ""
     text_collection: str = "post_chunks"
+    onnx_intra_op_threads: int = 0
+    image_tower_idle_unload_seconds: int = 0
     chunk_size: int = 400
     chunk_overlap: int = 80
     rag_top_k: int = 15
@@ -33,6 +41,9 @@ class Settings(BaseSettings):
     llm_timeout_seconds: float = 30.0
     bot_reclaim_interval_ms: int = 10_000
     bot_min_idle_time_ms: int = 30_000
+    bot_concurrency: int = 4
+    bot_max_inflight_per_conversation: int = 1
+    bot_drain_timeout_seconds: float = 10.0
     rag_prompt_version: str = "rag-v1"
     agent_enabled: bool = True
     agent_max_rounds: int = 4
@@ -72,11 +83,14 @@ class Settings(BaseSettings):
         ranges = {
             "embedding_batch_size": (1, 128),
             "embedding_concurrency": (1, 32),
+            "image_tower_idle_unload_seconds": (0, 86_400),
             "chunk_size": (32, 2000),
             "rag_top_k": (1, 50),
             "rag_max_sources": (1, 20),
             "bot_reclaim_interval_ms": (1000, 600_000),
             "bot_min_idle_time_ms": (1000, 3_600_000),
+            "bot_concurrency": (1, 16),
+            "bot_max_inflight_per_conversation": (1, 4),
             "agent_max_rounds": (1, 12),
             "agent_max_tool_calls": (1, 32),
             "agent_max_parallel_tools": (1, 8),

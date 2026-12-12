@@ -207,9 +207,7 @@ def source_support(post_id: int, anchor: str) -> list[dict[str, object]]:
     return [{"post_id": post_id, "anchor": anchor}]
 
 
-def validate_source_support(
-    rows: list[dict[str, object]], posts: list[dict[str, object]]
-) -> None:
+def validate_source_support(rows: list[dict[str, object]], posts: list[dict[str, object]]) -> None:
     captions = {int(item["post_id"]): str(item["caption"]) for item in posts}
     for row in rows:
         expected = [int(value) for value in row.get("expected_source_post_ids", [])]
@@ -498,9 +496,7 @@ def build_rag_v2(posts: list[dict[str, object]]) -> list[dict[str, object]]:
                 "category": "multi-source",
                 "reference_answer": "；".join(item[1] for item in selected),
                 "expected_source_post_ids": [item[0] for item in selected],
-                "source_support": [
-                    {"post_id": item[0], "anchor": item[3]} for item in selected
-                ],
+                "source_support": [{"post_id": item[0], "anchor": item[3]} for item in selected],
                 "label_status": "source_reviewed_v2",
             }
         )
@@ -547,9 +543,7 @@ def build_agent_v2(posts: list[dict[str, object]]) -> list[dict[str, object]]:
                 "question": question,
                 "category": category,
                 "expected_source_post_ids": [item[0] for item in expected],
-                "source_support": [
-                    {"post_id": item[0], "anchor": item[1]} for item in expected
-                ],
+                "source_support": [{"post_id": item[0], "anchor": item[1]} for item in expected],
                 "expected_tools": expected_tools,
                 "allowed_tools": allowed_tools,
                 "forbidden_tools": forbidden_tools,
@@ -668,7 +662,9 @@ def main() -> None:
     write_jsonl(rag_output, rag_rows)
     write_jsonl(agent_output, agent_rows)
     print(f"[PASS] wrote current {args.version} RAG dataset: {rag_output} ({len(rag_rows)} rows)")
-    print(f"[PASS] wrote current {args.version} Agent dataset: {agent_output} ({len(agent_rows)} rows)")
+    print(
+        f"[PASS] wrote current {args.version} Agent dataset: {agent_output} ({len(agent_rows)} rows)"
+    )
 
 
 if __name__ == "__main__":

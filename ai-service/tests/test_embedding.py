@@ -1,10 +1,12 @@
 from types import SimpleNamespace
 
+import pytest
+
 from app.core.embedding import ImageEmbedder
 
 
 def test_image_embedding_is_normalized_512_dimensions():
-    import torch
+    torch = pytest.importorskip("torch")
     from PIL import Image
 
     class Processor:
@@ -30,7 +32,7 @@ def test_explicit_cpu_device_is_supported():
 
 
 def test_current_transformers_pooler_output_is_supported():
-    import torch
+    torch = pytest.importorskip("torch")
     from PIL import Image
 
     class Processor:

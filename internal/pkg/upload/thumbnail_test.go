@@ -2,11 +2,21 @@ package upload
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"image"
 	"image/color"
 	"image/jpeg"
 	"image/png"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"sync"
 	"testing"
+
+	"github.com/minio/minio-go/v7"
+	"github.com/minio/minio-go/v7/pkg/credentials"
 )
 
 func TestSquareCrop_Horizontal(t *testing.T) {
@@ -91,6 +101,26 @@ func TestDecodeImage_PNG(t *testing.T) {
 	}
 }
 
+func TestDecodeImage_OpaqueExtendedWebP(t *testing.T) {
+	data, err := os.ReadFile("testdata/opaque-profile.webp")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Canvas may attach an ICC profile even when an image has no alpha channel.
+	config, err := decodeImageConfig(bytes.NewReader(data), "image/webp")
+	if err != nil {
+		t.Fatalf("decode WebP config: %v", err)
+	}
+	decoded, err := decodeImage(bytes.NewReader(data), "image/webp")
+	if err != nil {
+		t.Fatalf("decode WebP: %v", err)
+	}
+	if config.Width != 16 || config.Height != 12 || decoded.Bounds() != image.Rect(0, 0, 16, 12) {
+		t.Fatalf("unexpected WebP dimensions: config=%dx%d, bounds=%v", config.Width, config.Height, decoded.Bounds())
+	}
+}
+
 func TestDecodeImage_Unsupported(t *testing.T) {
 	decoded, err := decodeImage(bytes.NewReader([]byte{}), "application/pdf")
 	if err != nil {
@@ -123,6 +153,29 @@ func TestThumbSizeConstants(t *testing.T) {
 	}
 	if MediumSize != 1200 {
 		t.Errorf("MediumSize = %d, want 1200", MediumSize)
+	}
+	if MediumJPEGQuality != 80 {
+		t.Errorf("MediumJPEGQuality = %d, want 80", MediumJPEGQuality)
+	}
+	if ThumbJPEGQuality != 72 {
+		t.Errorf("ThumbJPEGQuality = %d, want 72", ThumbJPEGQuality)
+	}
+}
+
+func TestSquareCropZeroCopyNRGBA(t *testing.T) {
+	img := image.NewNRGBA(image.Rect(0, 0, 200, 100))
+	cropped := squareCrop(img, 200, 100)
+	nrgba, ok := cropped.(*image.NRGBA)
+	if !ok {
+		t.Fatalf("expected zero-copy *image.NRGBA, got %T", cropped)
+	}
+	if nrgba.Bounds() != image.Rect(0, 0, 100, 100) {
+		t.Fatalf("bounds = %v, want (0,0)-(100,100)", nrgba.Bounds())
+	}
+	// Mutating original center pixel must reflect in zero-copy cropped view.
+	img.SetNRGBA(50, 0, color.NRGBA{R: 12, G: 34, B: 56, A: 255})
+	if got := nrgba.NRGBAAt(0, 0); got != (color.NRGBA{R: 12, G: 34, B: 56, A: 255}) {
+		t.Fatalf("cropped pixel = %v, expected zero-copy shared backing slice", got)
 	}
 }
 
@@ -178,5 +231,98 @@ func TestExtensionForContentType(t *testing.T) {
 		if got := extensionForContentType(contentType); got != want {
 			t.Fatalf("extensionForContentType(%q) = %q, want %q", contentType, got, want)
 		}
+	}
+}
+
+func TestProcessAndUploadRejectsTruncatedPNG(t *testing.T) {
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, image.NewRGBA(image.Rect(0, 0, 10, 10))); err != nil {
+		t.Fatalf("encode PNG: %v", err)
+	}
+	// A PNG's final IEND chunk is 12 bytes. Removing it keeps the header valid.
+	truncated := buf.Bytes()[:buf.Len()-12]
+	if _, err := decodeImageConfig(bytes.NewReader(truncated), "image/png"); err != nil {
+		t.Fatalf("expected a valid PNG header: %v", err)
+	}
+
+	result, err := ProcessAndUploadContext(context.Background(), bytes.NewReader(truncated),
+		int64(len(truncated)), "image/png", "truncated.png")
+	if result != nil || !errors.Is(err, ErrInvalidImage) {
+		t.Fatalf("ProcessAndUploadContext() = (%v, %v), want nil and ErrInvalidImage", result, err)
+	}
+}
+
+func TestProcessAndUploadCleansUpAttemptedVariantsWhenOriginalFails(t *testing.T) {
+	// Generate a >1200px JPEG so both mediumBuf and thumbBuf are produced.
+	img := image.NewRGBA(image.Rect(0, 0, 1400, 1400))
+	var jpegBuf bytes.Buffer
+	if err := jpeg.Encode(&jpegBuf, img, &jpeg.Options{Quality: 70}); err != nil {
+		t.Fatalf("encode jpeg: %v", err)
+	}
+
+	var mu sync.Mutex
+	deleted := make([]string, 0, 3)
+
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodPut:
+			// Fail original immediately; also return 500 for medium/thumb so
+			// mediumUploaded & thumbUploaded remain false — cleanup MUST STILL
+			// issue DELETE for all attempted variants.
+			w.WriteHeader(http.StatusInternalServerError)
+		case http.MethodDelete:
+			mu.Lock()
+			deleted = append(deleted, r.URL.Path)
+			mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	defer server.Close()
+
+	endpoint := strings.TrimPrefix(server.URL, "https://")
+	client, err := minio.New(endpoint, &minio.Options{
+		Creds:        credentials.NewStaticV4("ak", "sk", ""),
+		Secure:       true,
+		Region:       "us-east-1",
+		BucketLookup: minio.BucketLookupPath,
+		Transport:    server.Client().Transport,
+	})
+	if err != nil {
+		t.Fatalf("minio.New: %v", err)
+	}
+
+	prevClient, prevBucket, prevMax := Client, bucketName, maxSize
+	Client = client
+	bucketName = "shareo-test"
+	maxSize = 10 * 1024 * 1024
+	t.Cleanup(func() {
+		Client = prevClient
+		bucketName = prevBucket
+		maxSize = prevMax
+	})
+
+	_, err = ProcessAndUploadContext(context.Background(), bytes.NewReader(jpegBuf.Bytes()), int64(jpegBuf.Len()), "image/jpeg", "big.jpg")
+	if err == nil {
+		t.Fatal("expected ProcessAndUploadContext to fail when original PUT fails")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	var sawOrig, sawMed, sawThumb bool
+	for _, p := range deleted {
+		if strings.Contains(p, "/posts/original/") {
+			sawOrig = true
+		}
+		if strings.Contains(p, "/posts/medium/") {
+			sawMed = true
+		}
+		if strings.Contains(p, "/posts/thumb/") {
+			sawThumb = true
+		}
+	}
+	if !sawOrig || !sawMed || !sawThumb {
+		t.Fatalf("expected DELETE for original, medium, and thumb; got %v", deleted)
 	}
 }

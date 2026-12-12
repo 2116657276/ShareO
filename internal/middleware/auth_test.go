@@ -55,18 +55,40 @@ func TestAuthRequired_InvalidToken(t *testing.T) {
 }
 
 func TestAuthRequired_InvalidToken_WebRedirect(t *testing.T) {
-	// Web path with invalid cookie token redirects to /login
-	handler := AuthRequired()(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
-	w := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodGet, "/home", nil)
-	req.AddCookie(&http.Cookie{Name: "token", Value: "invalid-token"})
-	handler.ServeHTTP(w, req)
+	for _, tc := range []struct {
+		name   string
+		env    string
+		secure bool
+	}{
+		{name: "default"},
+		{name: "true", env: "true", secure: true},
+		{name: "one", env: "1", secure: true},
+		{name: "false", env: "false"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("SHAREO_COOKIE_SECURE", tc.env)
+			handler := AuthRequired()(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+			w := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodGet, "/home", nil)
+			req.AddCookie(&http.Cookie{Name: "token", Value: "invalid-token"})
+			handler.ServeHTTP(w, req)
 
-	if w.Code != http.StatusFound {
-		t.Errorf("expected 302, got %d", w.Code)
-	}
-	if loc := w.Header().Get("Location"); loc != "/login" {
-		t.Errorf("expected Location /login, got %s", loc)
+			if w.Code != http.StatusFound || w.Header().Get("Location") != "/login" {
+				t.Fatalf("want 302 to /login, got %d to %q", w.Code, w.Header().Get("Location"))
+			}
+			cookies := w.Result().Cookies()
+			if len(cookies) != 1 {
+				t.Fatalf("got %d cookies, want 1", len(cookies))
+			}
+			cookie := cookies[0]
+			if cookie.Name != "token" || cookie.Value != "" || cookie.Path != "/" || cookie.MaxAge != -1 {
+				t.Fatalf("expected token deletion cookie, got %v", cookie)
+			}
+			if cookie.SameSite != http.SameSiteLaxMode || !cookie.HttpOnly || cookie.Secure != tc.secure {
+				t.Errorf("cookie security = SameSite %v, HttpOnly %v, Secure %v; want Lax, true, %v",
+					cookie.SameSite, cookie.HttpOnly, cookie.Secure, tc.secure)
+			}
+		})
 	}
 }
 

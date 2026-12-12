@@ -77,9 +77,7 @@ def runtime_internal_token() -> str:
     token = configured("SHAREO_INTERNAL_TOKEN")
     if token and token not in {"shareo-local-internal", "replace-with-a-random-value"}:
         return token
-    state_dir = pathlib.Path(
-        os.environ.get("SHAREO_LOCAL_STATE_DIR", "/tmp/shareo-local")
-    )
+    state_dir = pathlib.Path(os.environ.get("SHAREO_LOCAL_STATE_DIR", "/tmp/shareo-local"))
     try:
         return (state_dir / "internal-token").read_text(encoding="utf-8").strip()
     except OSError:
@@ -276,7 +274,9 @@ def load_captions(photos: list[pathlib.Path]) -> dict[str, dict[str, str]]:
         filename = str(entry.get("filename", ""))
         caption = str(entry.get("caption", "")).strip()
         if filename != photo.name:
-            fail(f"caption SHA-256 entry {digest} is bound to {filename!r}, expected {photo.name!r}")
+            fail(
+                f"caption SHA-256 entry {digest} is bound to {filename!r}, expected {photo.name!r}"
+            )
         if not 5 <= len(caption) <= 30:
             fail(f"caption for {photo.name} must be 5-30 characters")
         if any(value in caption.lower() for value in ("token", "api", "http", "authorization")):
@@ -363,7 +363,9 @@ def ensure_pristine_database(manifest: dict[str, Any]) -> None:
             )
         }
         if found_ids != seed_ids or counts["posts"] != len(seed_ids):
-            fail("target PostgreSQL contains posts outside the interrupted local seed; refusing deletion")
+            fail(
+                "target PostgreSQL contains posts outside the interrupted local seed; refusing deletion"
+            )
         if counts["post_images"] > len(seed_ids):
             fail("target PostgreSQL contains image rows outside the interrupted local seed")
     elif counts["post_images"]:
@@ -371,7 +373,9 @@ def ensure_pristine_database(manifest: dict[str, Any]) -> None:
     if counts["system_logs"] and not manifest.get("posts"):
         fail("target PostgreSQL already contains system logs; refusing automatic deletion")
     if any(counts[name] for name in INTERACTION_TABLES):
-        fail("target PostgreSQL already contains interaction, chat or outbox data; refusing automatic deletion")
+        fail(
+            "target PostgreSQL already contains interaction, chat or outbox data; refusing automatic deletion"
+        )
     print("[PASS] target PostgreSQL has no old posts, interactions, chat or outbox data")
 
 
@@ -385,6 +389,7 @@ def ensure_test_user() -> None:
         fail("failed to generate test-user password hash")
     env = os.environ.copy()
     env["PGPASSWORD"] = DB_PASSWORD
+
     def sql_literal(value: str) -> str:
         return "'" + value.replace("'", "''") + "'"
 
@@ -440,7 +445,9 @@ def shutil_which(command: str) -> str | None:
 def configure_minio_alias() -> None:
     MC_CONFIG_DIR.mkdir(parents=True, exist_ok=True)
     endpoint = MINIO_ENDPOINT if "://" in MINIO_ENDPOINT else f"http://{MINIO_ENDPOINT}"
-    mc_command("alias", "set", MINIO_ALIAS, endpoint, MINIO_ACCESS_KEY, MINIO_SECRET_KEY, "--api", "S3v4")
+    mc_command(
+        "alias", "set", MINIO_ALIAS, endpoint, MINIO_ACCESS_KEY, MINIO_SECRET_KEY, "--api", "S3v4"
+    )
 
 
 def list_minio_objects() -> list[str]:
@@ -462,7 +469,9 @@ def list_minio_objects() -> list[str]:
 def clear_minio_bucket() -> list[str]:
     objects = list_minio_objects()
     OBJECT_SNAPSHOT_FILE.parent.mkdir(parents=True, exist_ok=True)
-    OBJECT_SNAPSHOT_FILE.write_text(json.dumps(objects, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    OBJECT_SNAPSHOT_FILE.write_text(
+        json.dumps(objects, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
     OBJECT_SNAPSHOT_FILE.chmod(0o600)
     if objects:
         mc_command("rm", "--recursive", "--force", f"{MINIO_ALIAS}/{MINIO_BUCKET}")
@@ -473,7 +482,9 @@ def clear_minio_bucket() -> list[str]:
 
 
 def clear_shareo_redis() -> None:
-    keys = run_command(["redis-cli", "-h", "127.0.0.1", "-p", "6379", "--scan", "--pattern", "shareo:*"]).splitlines()
+    keys = run_command(
+        ["redis-cli", "-h", "127.0.0.1", "-p", "6379", "--scan", "--pattern", "shareo:*"]
+    ).splitlines()
     if keys:
         run_command(["redis-cli", "-h", "127.0.0.1", "-p", "6379", "DEL", *keys])
     print(f"[PASS] cleared {len(keys)} ShareO Redis keys")
@@ -604,10 +615,17 @@ def verify_final(manifest: dict[str, Any], posts: list[dict[str, Any]]) -> None:
         details = result.get(collection, {})
         if details.get("repair_posts") or details.get("stale_posts"):
             fail(f"reconcile-index found differences in {collection}")
-    print("[PASS] database, pgvector, MinIO, image proxy, Feed and semantic image search match the corpus")
+    print(
+        "[PASS] database, pgvector, MinIO, image proxy, Feed and semantic image search match the corpus"
+    )
 
 
-def publish_posts(photos: list[pathlib.Path], captions: dict[str, dict[str, str]], manifest: dict[str, Any], token: str) -> list[dict[str, Any]]:
+def publish_posts(
+    photos: list[pathlib.Path],
+    captions: dict[str, dict[str, str]],
+    manifest: dict[str, Any],
+    token: str,
+) -> list[dict[str, Any]]:
     posts_by_filename = {item["filename"]: item for item in manifest.get("posts", [])}
     manifest["status"] = "publishing"
     for index, photo in enumerate(photos):
@@ -630,7 +648,9 @@ def publish_posts(photos: list[pathlib.Path], captions: dict[str, dict[str, str]
             delete_seed_posts({int(existing["post_id"])})
             posts_by_filename.pop(photo.name, None)
 
-        status, raw = http_request("POST", f"{BASE_URL}/api/v1/upload", token=token, file_path=photo)
+        status, raw = http_request(
+            "POST", f"{BASE_URL}/api/v1/upload", token=token, file_path=photo
+        )
         upload = json_body(status, raw, f"upload {photo.name}")
         urls = upload.get("data", {}).get("urls", {})
         image_url = str(urls.get("original") or upload.get("data", {}).get("url", ""))
@@ -675,7 +695,9 @@ def clear_seed_audit_logs() -> None:
 
 def main() -> int:
     if os.environ.get("CONFIRM") != "YES":
-        print("[FAIL] run with CONFIRM=YES; this clears the configured MinIO bucket", file=sys.stderr)
+        print(
+            "[FAIL] run with CONFIRM=YES; this clears the configured MinIO bucket", file=sys.stderr
+        )
         return 2
     if not (BASE_URL.startswith("http://127.0.0.1:") or BASE_URL.startswith("http://localhost:")):
         print("[FAIL] local photo seed only permits localhost BASE_URL", file=sys.stderr)
@@ -737,7 +759,16 @@ def main() -> int:
     run_command(["make", "-s", "backfill-index"], env=env)
     for _ in range(180):
         pending = run_command(
-            ["redis-cli", "-h", "127.0.0.1", "-p", "6379", "XPENDING", "shareo:stream:index_post", "ai-workers"]
+            [
+                "redis-cli",
+                "-h",
+                "127.0.0.1",
+                "-p",
+                "6379",
+                "XPENDING",
+                "shareo:stream:index_post",
+                "ai-workers",
+            ]
         ).splitlines()
         if pending and pending[0].strip() == "0":
             break

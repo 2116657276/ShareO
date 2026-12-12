@@ -1,4 +1,4 @@
-"""LangGraph orchestration for a bounded, citation-constrained Agent."""
+"""Pure-async loop orchestration for a bounded, citation-constrained Agent."""
 
 import asyncio
 import json
@@ -7,8 +7,6 @@ import re
 import time
 from dataclasses import dataclass
 from typing import Any, TypedDict
-
-from langgraph.graph import END, START, StateGraph
 
 from app.config import settings
 from app.rag.pipeline import NO_ANSWER, Citation
@@ -139,17 +137,18 @@ class AgentRunner:
     def __init__(self, provider: OpenAICompatibleProvider, tools: AgentToolRuntime) -> None:
         self.provider = provider
         self.tools = tools
-        graph = StateGraph(AgentState)
-        graph.add_node("decide", self._decide)
-        graph.add_node("execute_tools", self._execute_tools)
-        graph.add_edge(START, "decide")
-        graph.add_conditional_edges(
-            "decide",
-            self._route_after_decide,
-            {"execute_tools": "execute_tools", "finish": END},
-        )
-        graph.add_edge("execute_tools", "decide")
-        self.graph = graph.compile()
+
+    async def _run_loop(self, initial_state: AgentState) -> AgentState:
+        state: AgentState = dict(initial_state)
+        max_iterations = settings.agent_max_rounds + 2
+        for _ in range(max_iterations):
+            decision = await self._decide(state)
+            state.update(decision)
+            if self._route_after_decide(state) == "finish":
+                break
+            tool_updates = await self._execute_tools(state)
+            state.update(tool_updates)
+        return state
 
     async def answer(
         self,
@@ -181,7 +180,7 @@ class AgentRunner:
         if remaining <= 0:
             return self._failed_answer("timeout", "timeout", started)
         try:
-            result = await asyncio.wait_for(self.graph.ainvoke(initial_state), remaining)
+            result = await asyncio.wait_for(self._run_loop(initial_state), remaining)
         except asyncio.TimeoutError:
             return self._failed_answer("timeout", "timeout", started)
         except LLMError as exc:

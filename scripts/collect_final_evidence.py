@@ -23,17 +23,9 @@ EVIDENCE_DIR = ROOT / "docs" / "evidence" / "final-freeze"
 LOCAL_STATE_DIR = ROOT / ".local" / "shareo"
 
 DATASETS = {
-    "image_search_current": ROOT
-    / ".local"
-    / "shareo"
-    / "eval"
-    / "image_search_local_v1.jsonl",
+    "image_search_current": ROOT / ".local" / "shareo" / "eval" / "image_search_local_v1.jsonl",
     "rag_current": ROOT / ".local" / "shareo" / "eval" / "rag_qa_current_v2.jsonl",
-    "agent_current": ROOT
-    / ".local"
-    / "shareo"
-    / "eval"
-    / "agent_tasks_current_v2.jsonl",
+    "agent_current": ROOT / ".local" / "shareo" / "eval" / "agent_tasks_current_v2.jsonl",
     "post_search_current": ROOT / ".local" / "shareo" / "eval" / "post_search_v1.jsonl",
 }
 
@@ -82,19 +74,11 @@ METRIC_KEYS = {
 METRIC_ALIASES = {"ndcg_at_5": "ndcg_5", "precision_at_3": "precision_3"}
 
 LOG_PATTERNS = {
-    "image_total_ms": re.compile(
-        r"image search complete .*?duration_ms=(?P<value>[0-9.]+)"
-    ),
-    "rag_embedding_ms": re.compile(
-        r"rag answer complete .*?embedding_ms=(?P<value>[0-9.]+)"
-    ),
-    "rag_retrieval_ms": re.compile(
-        r"rag answer complete .*?retrieval_ms=(?P<value>[0-9.]+)"
-    ),
+    "image_total_ms": re.compile(r"image search complete .*?duration_ms=(?P<value>[0-9.]+)"),
+    "rag_embedding_ms": re.compile(r"rag answer complete .*?embedding_ms=(?P<value>[0-9.]+)"),
+    "rag_retrieval_ms": re.compile(r"rag answer complete .*?retrieval_ms=(?P<value>[0-9.]+)"),
     "rag_llm_ms": re.compile(r"rag answer complete .*?llm_ms=(?P<value>[0-9.]+)"),
-    "rag_postprocess_ms": re.compile(
-        r"rag answer complete .*?postprocess_ms=(?P<value>[0-9.]+)"
-    ),
+    "rag_postprocess_ms": re.compile(r"rag answer complete .*?postprocess_ms=(?P<value>[0-9.]+)"),
     "rag_total_ms": re.compile(r"rag answer complete .*?total_ms=(?P<value>[0-9.]+)"),
 }
 
@@ -264,7 +248,9 @@ def runtime_snapshot(readiness: dict[str, Any]) -> dict[str, Any]:
         "platform": platform.platform(),
         "network_environment": os.environ.get("SHAREO_EVAL_NETWORK", "unspecified"),
         "configured_keys": {
-            key: bool(runtime_internal_token()) if key == "SHAREO_INTERNAL_TOKEN" else bool(read_env_value(key))
+            key: bool(runtime_internal_token())
+            if key == "SHAREO_INTERNAL_TOKEN"
+            else bool(read_env_value(key))
             for key in configured_keys
         },
         "readiness": readiness,
@@ -288,23 +274,15 @@ def runtime_snapshot(readiness: dict[str, Any]) -> dict[str, Any]:
             "chunk_overlap": read_env_value("SHAREO_AI_CHUNK_OVERLAP", "80"),
             "rag_top_k": read_env_value("SHAREO_AI_RAG_TOP_K", "15"),
             "rag_max_sources": read_env_value("SHAREO_AI_RAG_MAX_SOURCES", "10"),
-            "llm_timeout_seconds": read_env_value(
-                "SHAREO_AI_LLM_TIMEOUT_SECONDS", "30.0"
-            ),
+            "llm_timeout_seconds": read_env_value("SHAREO_AI_LLM_TIMEOUT_SECONDS", "30.0"),
             "llm_max_attempts": "2",
             "agent_max_rounds": read_env_value("SHAREO_AI_AGENT_MAX_ROUNDS", "4"),
-            "agent_max_tool_calls": read_env_value(
-                "SHAREO_AI_AGENT_MAX_TOOL_CALLS", "6"
-            ),
-            "agent_max_parallel_tools": read_env_value(
-                "SHAREO_AI_AGENT_MAX_PARALLEL_TOOLS", "2"
-            ),
+            "agent_max_tool_calls": read_env_value("SHAREO_AI_AGENT_MAX_TOOL_CALLS", "6"),
+            "agent_max_parallel_tools": read_env_value("SHAREO_AI_AGENT_MAX_PARALLEL_TOOLS", "2"),
             "agent_max_observation_chars": read_env_value(
                 "SHAREO_AI_AGENT_MAX_OBSERVATION_CHARS", "12000"
             ),
-            "agent_timeout_seconds": read_env_value(
-                "SHAREO_AI_AGENT_TIMEOUT_SECONDS", "45.0"
-            ),
+            "agent_timeout_seconds": read_env_value("SHAREO_AI_AGENT_TIMEOUT_SECONDS", "45.0"),
         },
     }
 
@@ -407,17 +385,13 @@ def run_command(
                 "status": judge_summary.get("rag", {}).get("status"),
                 "average": judge_summary.get("rag", {}).get("average"),
                 "minimum": judge_summary.get("rag", {}).get("minimum"),
-                "human_fallback_count": judge_summary.get("rag", {}).get(
-                    "human_fallback_count"
-                ),
+                "human_fallback_count": judge_summary.get("rag", {}).get("human_fallback_count"),
             },
             "agent": {
                 "status": judge_summary.get("agent", {}).get("status"),
                 "average": judge_summary.get("agent", {}).get("average"),
                 "minimum": judge_summary.get("agent", {}).get("minimum"),
-                "human_fallback_count": judge_summary.get("agent", {}).get(
-                    "human_fallback_count"
-                ),
+                "human_fallback_count": judge_summary.get("agent", {}).get("human_fallback_count"),
             },
         }
     if env_overrides:
@@ -431,9 +405,7 @@ def failure_summary(log_path: Path) -> str:
     try:
         lines = [
             line.strip()
-            for line in log_path.read_text(
-                encoding="utf-8", errors="replace"
-            ).splitlines()
+            for line in log_path.read_text(encoding="utf-8", errors="replace").splitlines()
             if line.strip()
         ]
     except OSError:
@@ -461,9 +433,7 @@ def add_blocked(
     args: list[str],
     results: list[dict[str, Any]],
 ) -> None:
-    results.append(
-        {"label": label, "command": args, "status": "blocked", "reason": reason}
-    )
+    results.append({"label": label, "command": args, "status": "blocked", "reason": reason})
     print(f"[BLOCKED] {label}: {reason}")
 
 
@@ -492,9 +462,7 @@ def report_metrics(path: Path) -> dict[str, Any]:
     human_scoring = data.get("human_scoring")
     if isinstance(human_scoring, dict):
         result["human_scoring"] = {
-            key: human_scoring[key]
-            for key in ("status", "expected_count")
-            if key in human_scoring
+            key: human_scoring[key] for key in ("status", "expected_count") if key in human_scoring
         }
     quality_judgement = data.get("quality_judgement")
     if isinstance(quality_judgement, dict):
@@ -527,9 +495,7 @@ def report_metrics(path: Path) -> dict[str, Any]:
             result[key] = value
     failure_categories = data.get("failure_categories")
     if not isinstance(failure_categories, dict):
-        failure_categories = (
-            data.get("agent", {}).get("report", {}).get("failure_categories")
-        )
+        failure_categories = data.get("agent", {}).get("report", {}).get("failure_categories")
     if isinstance(failure_categories, dict):
         result["failure_categories"] = failure_categories
     return result
@@ -540,9 +506,11 @@ def numeric_summary(values: list[float]) -> dict[str, Any]:
         return {"status": "unavailable", "reason": "no numeric samples"}
     ordered = sorted(values)
     mean = sum(values) / len(values)
-    median = ordered[len(ordered) // 2] if len(ordered) % 2 else (
-        ordered[len(ordered) // 2 - 1] + ordered[len(ordered) // 2]
-    ) / 2
+    median = (
+        ordered[len(ordered) // 2]
+        if len(ordered) % 2
+        else (ordered[len(ordered) // 2 - 1] + ordered[len(ordered) // 2]) / 2
+    )
     variance = sum((value - mean) ** 2 for value in values) / len(values)
     return {
         "status": "available",
@@ -613,8 +581,7 @@ def support_summary(payload: dict[str, Any]) -> dict[str, Any]:
         "method": payload.get("method"),
         "manifest_sha256": payload.get("manifest_sha256"),
         "quality_gate_passed": all(
-            payload.get(kind, {}).get("quality_gate_passed") is True
-            for kind in ("rag", "agent")
+            payload.get(kind, {}).get("quality_gate_passed") is True for kind in ("rag", "agent")
         ),
     }
     for kind in ("rag", "agent"):
@@ -642,9 +609,7 @@ def support_summary(payload: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
-def source_fingerprint(
-    before: dict[str, Any], after: dict[str, Any]
-) -> dict[str, Any]:
+def source_fingerprint(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any]:
     before_git = before.get("git", {})
     after_git = after.get("git", {})
     before_diff = before_git.get("diff_sha256")
@@ -754,9 +719,7 @@ def update_retained_runs(
     write_json(path, retained)
 
 
-def merge_human_handoffs(
-    judgements: list[dict[str, Any]], run_id: str
-) -> dict[str, Any]:
+def merge_human_handoffs(judgements: list[dict[str, Any]], run_id: str) -> dict[str, Any]:
     """Union fallback rows from all rounds while keeping only redacted fields."""
     merged: dict[tuple[str, str], dict[str, Any]] = {}
     for round_index, payload in enumerate(judgements, 1):
@@ -828,9 +791,7 @@ def load_json(path: Path) -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
-def build_human_handoff(
-    quality_judgement: dict[str, Any], run_id: str
-) -> dict[str, Any]:
+def build_human_handoff(quality_judgement: dict[str, Any], run_id: str) -> dict[str, Any]:
     """Create a minimal, redacted handoff for rows the AI judge cannot clear."""
     items: list[dict[str, Any]] = []
     for kind in ("rag", "agent"):
@@ -847,11 +808,11 @@ def build_human_handoff(
                 continue
             fallback = fallback_by_id[str(row["id"])]
             reasons = fallback.get("reasons", [])
-            recommendation = (
-                "复核答案、期望来源和评测题意；只记录人工结论，不修改本次运行结果。"
-            )
+            recommendation = "复核答案、期望来源和评测题意；只记录人工结论，不修改本次运行结果。"
             if "missing_expected_sources" in reasons:
-                recommendation = "优先核对期望来源是否与题目一致，再判断答案是否漏引或评测数据存在语义错配。"
+                recommendation = (
+                    "优先核对期望来源是否与题目一致，再判断答案是否漏引或评测数据存在语义错配。"
+                )
             elif "score_below_3" in reasons:
                 recommendation = "确认答案是否真正完成用户请求；若拒答是有意的安全边界，记录理由，否则提出最小修复。"
             items.append(
@@ -900,23 +861,16 @@ def chain_evidence(
     def window(labels: list[str]) -> dict[str, Any]:
         selected = [by_label[label] for label in labels if label in by_label]
         timestamps = [
-            item[key]
-            for item in selected
-            for key in ("started_at", "finished_at")
-            if item.get(key)
+            item[key] for item in selected for key in ("started_at", "finished_at") if item.get(key)
         ]
         return {
             "started_at": min(timestamps) if timestamps else None,
             "finished_at": max(timestamps) if timestamps else None,
-            "duration_ms": round(
-                sum(float(item.get("duration_ms", 0)) for item in selected), 1
-            ),
+            "duration_ms": round(sum(float(item.get("duration_ms", 0)) for item in selected), 1),
         }
 
     def status(labels: list[str]) -> str:
-        values = [
-            by_label[label].get("status") for label in labels if label in by_label
-        ]
+        values = [by_label[label].get("status") for label in labels if label in by_label]
         if any(value == "blocked" for value in values):
             return "blocked"
         if any(value == "needs_human_review" for value in values):
@@ -946,12 +900,8 @@ def chain_evidence(
             "publish-approve-index-search-visibility",
             ["integration", "local-stack", "api"],
         ),
-        base(
-            "private-chat-bot-rag-citation-websocket", ["api", *ai_labels]
-        ),
-        base(
-            "explicit-agent-tools-trace-citation", ["api", *agent_labels]
-        ),
+        base("private-chat-bot-rag-citation-websocket", ["api", *ai_labels]),
+        base("explicit-agent-tools-trace-citation", ["api", *agent_labels]),
         {
             "scenario_id": "dependency-failure-degradation-recovery",
             "status": "not_run",
@@ -1008,9 +958,7 @@ def chain_evidence(
     for row in agent_rows:
         if not isinstance(row, dict):
             continue
-        sequence = (
-            ">".join(str(tool) for tool in (row.get("actual_tools") or [])) or "none"
-        )
+        sequence = ">".join(str(tool) for tool in (row.get("actual_tools") or [])) or "none"
         sequences[sequence] = sequences.get(sequence, 0) + 1
         retries += int(row.get("provider_retries", 0) or 0)
     chains[2]["relevant_record_ids"] = sorted(citation_ids)
@@ -1026,9 +974,7 @@ def chain_evidence(
     chains[2]["retry_count"] = retries
     chains[2]["failure_category"] = (
         "quality_gate: source_hit_rate/tool_selection"
-        if any(
-            by_label.get(label, {}).get("status") == "fail" for label in agent_labels
-        )
+        if any(by_label.get(label, {}).get("status") == "fail" for label in agent_labels)
         else None
     )
     chains[2]["final_assertion"] = (
@@ -1111,9 +1057,7 @@ def metric_availability(reports: dict[str, dict[str, Any]]) -> dict[str, Any]:
     output: dict[str, Any] = {}
     for group, keys in requested.items():
         available_metrics = {
-            path
-            for source in sources[group]
-            for path in reports.get(source, {}).get("metrics", {})
+            path for source in sources[group] for path in reports.get(source, {}).get("metrics", {})
         }
         available = [
             key
@@ -1179,9 +1123,7 @@ def summarize_log_metrics(log_path: Path, offsets: dict[str, int]) -> dict[str, 
     return summary
 
 
-def report_metric(
-    metrics: dict[str, Any], suffix: str, preferred_prefix: str = ""
-) -> Any:
+def report_metric(metrics: dict[str, Any], suffix: str, preferred_prefix: str = "") -> Any:
     if preferred_prefix:
         preferred = metrics.get(f"{preferred_prefix}.{suffix}")
         if preferred is not None:
@@ -1201,12 +1143,8 @@ def report_latency_summary(
     return {
         "image_total_ms": {
             "source": "rag-image.json image_search report",
-            "p50_ms": report_metric(
-                image_metrics, "latency_p50_ms", "image_search.metrics"
-            ),
-            "p95_ms": report_metric(
-                image_metrics, "latency_p95_ms", "image_search.metrics"
-            ),
+            "p50_ms": report_metric(image_metrics, "latency_p50_ms", "image_search.metrics"),
+            "p95_ms": report_metric(image_metrics, "latency_p95_ms", "image_search.metrics"),
         },
         "rag_total_ms": {
             "source": "rag-image.json rag report",
@@ -1220,9 +1158,7 @@ def report_latency_summary(
         },
         "agent_tool_step_ms": {
             "status": "available"
-            if isinstance(
-                quality_reports.get("agent", {}).get("tool_step_latency"), dict
-            )
+            if isinstance(quality_reports.get("agent", {}).get("tool_step_latency"), dict)
             else "unavailable",
             "by_tool": quality_reports.get("agent", {}).get("tool_step_latency", {}),
         },
@@ -1239,9 +1175,7 @@ def report_latency_summary(
 
 def write_json(path: Path, payload: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-    )
+    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
 def write_failure_matrix(results: list[dict[str, Any]], path: Path) -> None:
@@ -1257,9 +1191,7 @@ def write_failure_matrix(results: list[dict[str, Any]], path: Path) -> None:
         status = result.get("status", "unknown")
         exit_code = result.get("exit_code", "—")
         reason = result.get("reason", result.get("failure_summary", ""))
-        lines.append(
-            f"| `{result.get('label', '')}` | `{status}` | {exit_code} | {reason} |"
-        )
+        lines.append(f"| `{result.get('label', '')}` | `{status}` | {exit_code} | {reason} |")
     lines.extend(
         [
             "| `compose-image-e2e` | `not_run` | — | local-only scope；Compose 图片链路未纳入本轮 |",
@@ -1351,9 +1283,7 @@ def main() -> int:
     write_json(raw_dir / "readiness-after-setup.json", readiness)
     runtime = runtime_snapshot(readiness)
     ai_log_path = local_state / "ai.log"
-    ai_log_offsets = {
-        str(ai_log_path): ai_log_path.stat().st_size if ai_log_path.exists() else 0
-    }
+    ai_log_offsets = {str(ai_log_path): ai_log_path.stat().st_size if ai_log_path.exists() else 0}
 
     for label, command in (
         ("check", ["make", "check"]),
@@ -1481,9 +1411,7 @@ def main() -> int:
                 {
                     "MACHINE_ONLY": "1",
                     "OUTPUT": str(rag_output.relative_to(local_state)),
-                    "IMAGE_DATASET": str(
-                        DATASETS["image_search_current"].relative_to(ROOT)
-                    ),
+                    "IMAGE_DATASET": str(DATASETS["image_search_current"].relative_to(ROOT)),
                     "RAG_DATASET": str(DATASETS["rag_current"].relative_to(ROOT)),
                     "ROUND": str(round_index),
                 },
@@ -1541,7 +1469,11 @@ def main() -> int:
                 }
             )
     else:
-        reason = "dataset source support audit did not pass" if not support_gate else "RAG or Agent readiness unavailable"
+        reason = (
+            "dataset source support audit did not pass"
+            if not support_gate
+            else "RAG or Agent readiness unavailable"
+        )
         for round_index in range(1, args.ai_eval_runs + 1):
             add_blocked(
                 f"eval-ai-real-provider-r{round_index:02d}",
@@ -1630,11 +1562,7 @@ def main() -> int:
     write_json(EVIDENCE_DIR / "runtime-snapshot.json", runtime)
 
     primary = next(
-        (
-            item
-            for item in round_data
-            if item["rag"].exists() and item["agent"].exists()
-        ),
+        (item for item in round_data if item["rag"].exists() and item["agent"].exists()),
         round_data[0] if round_data else None,
     )
     primary_paths = {
@@ -1646,9 +1574,7 @@ def main() -> int:
         "image_search_local": image_output,
         **primary_paths,
     }
-    quality_reports = {
-        name: report_metrics(path) for name, path in report_paths.items()
-    }
+    quality_reports = {name: report_metrics(path) for name, path in report_paths.items()}
     quality_judgement = load_json(primary["judge"]) if primary else {}
     worktree_manifest = load_json(worktree_output)
     judgements = [load_json(item["judge"]) for item in round_data if item["judge"].exists()]
@@ -1842,25 +1768,19 @@ def main() -> int:
         },
         "browser_smoke": browser_payload or {"status": "not_run"},
         "quality_gate_passed": strict_quality_passed,
-        "chains": chain_evidence(
-            raw_dir, results, report_paths, ai_labels, agent_labels
-        ),
+        "chains": chain_evidence(raw_dir, results, report_paths, ai_labels, agent_labels),
         "status_counts": {
             status: sum(item.get("status") == status for item in results)
             for status in ("pass", "fail", "blocked", "needs_human_review", "not_run")
         },
     }
     write_json(EVIDENCE_DIR / "run-manifest.json", manifest)
-    write_json(
-        EVIDENCE_DIR / "command-results.json", {"run_id": run_id, "results": results}
-    )
+    write_json(EVIDENCE_DIR / "command-results.json", {"run_id": run_id, "results": results})
     write_failure_matrix(results, EVIDENCE_DIR / "failure-matrix.md")
     update_retained_runs(run_id, runtime, quality, latency, manifest)
 
     failures = [
-        item
-        for item in results
-        if item.get("status") in {"fail", "blocked", "needs_human_review"}
+        item for item in results if item.get("status") in {"fail", "blocked", "needs_human_review"}
     ]
     print(f"Evidence bundle written for run {run_id}")
     print(f"Raw outputs: {raw_dir}")

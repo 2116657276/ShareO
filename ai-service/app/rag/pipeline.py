@@ -7,6 +7,8 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
+from app.core.embedding import run_embedding
+from app.core.scheduler import FairInferenceScheduler
 from app.config import settings
 from app.rag.embedding import TextEmbedder
 from app.rag.provider import LLMResponseError, OpenAICompatibleProvider
@@ -102,10 +104,12 @@ class RAGPipeline:
         embedder: TextEmbedder,
         vector_store: TextVectorStore,
         provider: OpenAICompatibleProvider,
+        scheduler: FairInferenceScheduler | None = None,
     ) -> None:
         self.embedder = embedder
         self.vector_store = vector_store
         self.provider = provider
+        self.scheduler = scheduler
 
     async def answer(
         self,
@@ -115,7 +119,16 @@ class RAGPipeline:
     ) -> RAGAnswer:
         total_started = time.perf_counter()
         embedding_started = time.perf_counter()
-        vector = await asyncio.to_thread(self.embedder.embed_query, question)
+        if self.scheduler is not None:
+            vector = await self.scheduler.run(
+                run_embedding,
+                self.embedder.embed_query,
+                question,
+                priority="online",
+                payload_bytes=len(question.encode("utf-8")),
+            )
+        else:
+            vector = await asyncio.to_thread(run_embedding, self.embedder.embed_query, question)
         embedding_ms = (time.perf_counter() - embedding_started) * 1000
 
         retrieval_started = time.perf_counter()

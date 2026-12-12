@@ -1,0 +1,6 @@
+**
+!scripts/
+!scripts/bootstrap_postgres.sh
+!migrations/
+!migrations/postgres/
+!migrations/postgres/*.sql

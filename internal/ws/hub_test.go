@@ -173,3 +173,36 @@ func TestHubConcurrentLifecycleNoGoroutineLeak(t *testing.T) {
 		time.Sleep(time.Millisecond)
 	}
 }
+
+func TestHubOnlineEpochTransitions(t *testing.T) {
+	hub := NewHub()
+	defer hub.Stop()
+
+	e0 := hub.OnlineEpoch()
+	c1 := &Client{hub: hub, userID: 42, send: make(chan []byte, 1), done: make(chan struct{})}
+	c2 := &Client{hub: hub, userID: 42, send: make(chan []byte, 1), done: make(chan struct{})}
+
+	hub.Register(c1)
+	e1 := hub.OnlineEpoch()
+	if e1 != e0+1 {
+		t.Fatalf("after first connect: epoch=%d, want %d", e1, e0+1)
+	}
+
+	// Second connection for same user must not bump OnlineEpoch.
+	hub.Register(c2)
+	if got := hub.OnlineEpoch(); got != e1 {
+		t.Fatalf("after second connect for same user: epoch=%d, want %d", got, e1)
+	}
+
+	// Removing one of two connections must not bump OnlineEpoch.
+	hub.Unregister(c1)
+	if got := hub.OnlineEpoch(); got != e1 {
+		t.Fatalf("after first disconnect (still online): epoch=%d, want %d", got, e1)
+	}
+
+	// Removing last connection transitions user offline and bumps OnlineEpoch.
+	hub.Unregister(c2)
+	if got := hub.OnlineEpoch(); got != e1+1 {
+		t.Fatalf("after last disconnect: epoch=%d, want %d", got, e1+1)
+	}
+}

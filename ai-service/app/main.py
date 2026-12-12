@@ -15,8 +15,9 @@ from redis.asyncio import Redis
 from app.config import settings
 from app.agent.graph import AgentRunner
 from app.agent.tools import AgentToolRuntime
-from app.core.embedding import ImageEmbedder
+from app.core.embedding import ImageEmbedder, run_embedding
 from app.core.pgvector import PostgresVectorDatabase
+from app.core.scheduler import FairInferenceScheduler, SchedulerOverloadedError
 from app.core.source_fingerprint import PROCESS_SOURCE_FINGERPRINT, PROCESS_STARTED_AT
 from app.core.vectorstore import ImageVectorStore
 from app.rag.embedding import TextEmbedder
@@ -29,7 +30,11 @@ logger = logging.getLogger(__name__)
 UNSAFE_INTERNAL_TOKENS = frozenset({"shareo-local-internal", "replace-with-a-random-value"})
 embedder = ImageEmbedder()
 vector_database = PostgresVectorDatabase(settings.database_url)
-vector_store = ImageVectorStore(vector_database, settings.image_collection)
+vector_store = ImageVectorStore(
+    vector_database,
+    settings.image_collection,
+    model_revision=embedder.revision if settings.image_backend != "torch" else None,
+)
 text_embedder = TextEmbedder()
 text_vector_store = TextVectorStore(vector_database, settings.text_collection)
 llm_provider = OpenAICompatibleProvider(
@@ -38,13 +43,22 @@ llm_provider = OpenAICompatibleProvider(
     settings.llm_model,
     settings.llm_timeout_seconds,
 )
-rag_pipeline = RAGPipeline(text_embedder, text_vector_store, llm_provider)
+inference_scheduler = FairInferenceScheduler(
+    max_exec=max(1, settings.embedding_concurrency),
+)
+rag_pipeline = RAGPipeline(
+    text_embedder,
+    text_vector_store,
+    llm_provider,
+    scheduler=inference_scheduler,
+)
 agent_tool_runtime = AgentToolRuntime(
     httpx.AsyncClient(timeout=10.0),
     text_embedder,
     text_vector_store,
     embedder,
     vector_store,
+    scheduler=inference_scheduler,
 )
 agent_runner = AgentRunner(llm_provider, agent_tool_runtime)
 
@@ -94,6 +108,27 @@ class RAGAnswerRequest(BaseModel):
         return value
 
 
+async def _image_tower_idle_unload_loop(
+    target_embedder: ImageEmbedder,
+    idle_seconds: float,
+    *,
+    check_interval: float | None = None,
+) -> None:
+    interval = (
+        max(1.0, min(15.0, idle_seconds / 2.0))
+        if check_interval is None
+        else max(0.01, check_interval)
+    )
+    while True:
+        await asyncio.sleep(interval)
+        try:
+            await asyncio.to_thread(target_embedder.unload_image_tower_if_idle, idle_seconds)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("image tower idle unload check failed: %s", exc)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Startup and shutdown lifecycle for ai-service."""
@@ -105,6 +140,13 @@ async def lifespan(app: FastAPI):
     logger.setLevel(settings.log_level)
     logger.info("ai-service starting (log_level=%s)", settings.log_level)
     app.state.embedding_semaphore = asyncio.Semaphore(max(1, settings.embedding_concurrency))
+    app.state.inference_scheduler = inference_scheduler
+    rag_pipeline.scheduler = inference_scheduler
+    agent_tool_runtime.scheduler = inference_scheduler
+    if settings.image_backend != "torch":
+        await asyncio.to_thread(embedder.verify_artifacts)
+    if settings.text_artifact_dir:
+        await asyncio.to_thread(text_embedder.verify_artifacts)
     try:
         await vector_database.open()
     except Exception as exc:
@@ -124,14 +166,19 @@ async def lifespan(app: FastAPI):
         text_vector_store=text_vector_store,
         rag_pipeline=rag_pipeline,
         agent_runner=agent_runner,
+        inference_scheduler=app.state.inference_scheduler,
     )
     app.state.worker_runtime = runtime
+    if settings.image_backend != "torch":
+        await vector_store.ensure_collection()
     await runtime.start()
     app.state.warmup_tasks = []
     if settings.embedding_warmup:
         warmups = (("image", embedder), ("text", text_embedder))
         for kind, model in warmups:
-            task = asyncio.create_task(asyncio.to_thread(model.warmup), name=f"warmup:{kind}")
+            task = asyncio.create_task(
+                asyncio.to_thread(run_embedding, model.warmup), name=f"warmup:{kind}"
+            )
 
             def warmup_done(done: asyncio.Task, label: str = kind) -> None:
                 try:
@@ -144,16 +191,30 @@ async def lifespan(app: FastAPI):
 
             task.add_done_callback(warmup_done)
             app.state.warmup_tasks.append(task)
+    app.state.image_unload_task = None
+    if settings.image_backend != "torch" and settings.image_tower_idle_unload_seconds > 0:
+        app.state.image_unload_task = asyncio.create_task(
+            _image_tower_idle_unload_loop(
+                embedder,
+                float(settings.image_tower_idle_unload_seconds),
+            ),
+            name="image-tower-idle-unload",
+        )
 
     yield
+    unload_task = getattr(app.state, "image_unload_task", None)
+    if unload_task is not None and not unload_task.done():
+        unload_task.cancel()
+        await asyncio.gather(unload_task, return_exceptions=True)
     warmup_tasks = [task for task in app.state.warmup_tasks if not task.done()]
     for task in warmup_tasks:
         task.cancel()
     if warmup_tasks:
         await asyncio.gather(*warmup_tasks, return_exceptions=True)
+    await runtime.stop()
+    await app.state.inference_scheduler.drain()
     await llm_provider.close()
     await agent_tool_runtime.http.aclose()
-    await runtime.stop()
     await vector_database.close()
     logger.info("ai-service shutting down")
 
@@ -365,6 +426,8 @@ async def answer_rag(
                 for item in result.citations
             ],
         }
+    except SchedulerOverloadedError as exc:
+        raise HTTPException(status_code=429, detail="rag capacity exceeded") from exc
     except LLMError as exc:
         logger.warning("rag provider failed category=%s error=%s", exc.category, exc)
         raise HTTPException(status_code=503, detail=f"rag unavailable: {exc.category}") from exc
@@ -384,11 +447,17 @@ async def search_images(
         raise HTTPException(status_code=503, detail="image model failed to load")
     started = time.perf_counter()
     try:
-        semaphore = getattr(app.state, "embedding_semaphore", None)
-        if semaphore is None:
-            semaphore = asyncio.Semaphore(max(1, settings.embedding_concurrency))
-        async with semaphore:
-            vector = await asyncio.to_thread(embedder.encode_text, payload.query)
+        scheduler = getattr(app.state, "inference_scheduler", None)
+        if scheduler is None:
+            scheduler = inference_scheduler
+            app.state.inference_scheduler = scheduler
+        vector = await scheduler.run(
+            run_embedding,
+            embedder.encode_text,
+            payload.query,
+            priority="online",
+            payload_bytes=len(payload.query.encode("utf-8")),
+        )
         requested = min(payload.limit, settings.search_max_limit)
         candidates = min(
             requested * max(1, settings.search_candidate_multiplier),
@@ -404,6 +473,8 @@ async def search_images(
             (time.perf_counter() - started) * 1000,
         )
         return {"results": results}
+    except SchedulerOverloadedError as exc:
+        raise HTTPException(status_code=429, detail="image search capacity exceeded") from exc
     except HTTPException:
         raise
     except Exception as exc:
@@ -422,11 +493,17 @@ async def search_posts(
         raise HTTPException(status_code=503, detail="text model failed to load")
     started = time.perf_counter()
     try:
-        semaphore = getattr(app.state, "embedding_semaphore", None)
-        if semaphore is None:
-            semaphore = asyncio.Semaphore(max(1, settings.embedding_concurrency))
-        async with semaphore:
-            vector = await asyncio.to_thread(text_embedder.embed_query, payload.query)
+        scheduler = getattr(app.state, "inference_scheduler", None)
+        if scheduler is None:
+            scheduler = inference_scheduler
+            app.state.inference_scheduler = scheduler
+        vector = await scheduler.run(
+            run_embedding,
+            text_embedder.embed_query,
+            payload.query,
+            priority="online",
+            payload_bytes=len(payload.query.encode("utf-8")),
+        )
         results = await text_vector_store.search(vector, payload.limit)
         logger.info(
             "post semantic search complete query_length=%d requested=%d results=%d duration_ms=%.1f",
@@ -436,6 +513,8 @@ async def search_posts(
             (time.perf_counter() - started) * 1000,
         )
         return {"results": results}
+    except SchedulerOverloadedError as exc:
+        raise HTTPException(status_code=429, detail="post search capacity exceeded") from exc
     except HTTPException:
         raise
     except Exception as exc:

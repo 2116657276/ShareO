@@ -3,6 +3,8 @@ server:
   port: 8080
   # OrbStack smoke runs on plain HTTP; debug keeps the auth cookie non-Secure.
   mode: debug
+  log_level: info
+  disable_access_log: false
   trusted_origins: []
 
 database:

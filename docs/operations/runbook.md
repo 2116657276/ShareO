@@ -128,6 +128,80 @@ Go、AI 和 MinIO 镜像的运行身份为 UID/GID `10001:10001`，运行日志�
 
 试跑仅使用合成账号、合成图片和试跑卷。暂停时执行 `shareo_compose --profile fixture stop`，保留卷以便继续验证。恢复时执行 `shareo_compose --profile fixture up --detach --wait`。
 
+## 低内存 VPS 部署
+
+> 分阶段性能与激进资源优化计划（方案 A+）见 [低内存与性能深度优化设计](../design/low-memory-optimization.md) 与 [ADR-010](../adr/ADR-010-low-memory-performance-architecture.md)。当前 **Stage 0–4 与 Stage 5.1 真实 LLM 评测已完成**：
+> - `deploy/compose.low-memory.yaml` 默认使用平衡配置。PostgreSQL 使用 `shared_buffers=128MB`、`effective_cache_size=512MB`、`work_mem=4MB`、`maintenance_work_mem=64MB`、`max_connections=35`、`max_wal_size=384MB` 和 `wal_compression=lz4`。Redis 使用 `--maxmemory 128mb`、`volatile-lru` 和 AOF 重写。Go 应用使用 `GOMEMLIMIT=256MiB`、`SHAREO_DB_MAX_OPEN_CONNS=16`、`SHAREO_REDIS_POOL_SIZE=12`、`SHAREO_LOG_LEVEL=info` 和 `SHAREO_DISABLE_ACCESS_LOG=true`。AI 图像塔空闲卸载时间为 `SHAREO_AI_IMAGE_TOWER_IDLE_UNLOAD_SECONDS=300`。全部容器统一启用 `json-file` 日志轮转（`10m × 3`）。
+> - 对象清理改由 `upload_cleanup_tasks` 持久重试；Redis Streams 由后台执行消费组安全 `XTRIM MINID` 裁剪；会话未读计数、Bot outbox 终态索引与 `halfvec` HNSW 表达索引由 `009`–`011` 维护（`002`/`005` 已在检测到 `*_halfvec` 索引存在时跳过旧全精度 HNSW 重建，重复执行 `scripts/bootstrap_postgres.sh` 幂等安全）。
+> - 文本编码器按 Stage 5.1 真实 LLM 评测裁定**维持 FP32 `bge-small-zh-v1.5` 默认**；如需在极端内存受限环境试验混合精度动态 INT8 离线包，可在宿主机 `export` 环境执行 `scripts/quantize_text_encoder.py`（默认 `--preset mixed` 保留 `Attention` 为 FP32，亦支持 `conservative`/`full` 与 `--exclude-node-patterns`）并通过 `SHAREO_AI_TEXT_ARTIFACT_DIR` 挂载。
+> - Go 运行镜像已切换为内嵌静态资源的 `FROM scratch`（内置 `-healthcheck` 与可写 `/tmp`）；多实例水平扩展时须显式配置 `SHAREO_MULTI_NODE_PRESENCE=true`。
+
+低内存配置保留原有 Web、Bot、正文检索及语义搜图。建议先用 RN50，并在新部署前测量整栈
+峰值。原版 Compose 命令继续使用原 ViT；两种图片模型各有独立的 pgvector 表。
+在开发机的独立 Python 3.12 环境准备导出依赖，沿用 `ai-service/uv.lock` 的运行依赖，
+另装 `onnx==1.21.0`。导出 RN50 还需要 `cn-clip==1.6.0` 与适配开发机 PyTorch 的
+`torchvision`。将生成的目录传到 VPS，模型产物无需放入 Git。
+
+```bash
+PYTHONPATH=ai-service python scripts/export_image_encoder.py rn50-onnx /absolute/path/rn50
+export SHAREO_IMAGE_ARTIFACTS=/absolute/path/rn50
+
+shareo_lowmem() {
+  docker compose --project-name shareo-lowmem --env-file .local/shareo/compose/.env \
+    -f deploy/compose.orbstack.yaml -f deploy/compose.low-memory.yaml "$@"
+}
+
+shareo_lowmem config --quiet
+shareo_lowmem up --detach --build --wait
+shareo_lowmem exec -T ai-service python -m app.commands.reconcile_index
+shareo_lowmem exec -T ai-service python -m app.commands.reconcile_index --apply
+```
+
+已有数据库从原版切入时，在 `up` 前运行一次同项目的
+`shareo_lowmem run --rm postgres-init`，应用增量迁移。首次部署由 Compose 启动初始化服务。
+等待对账中的图片补建队列排空，再重复 dry-run 确认差异清零。RN50 默认阈值为 `0.48`，
+来自项目开发集的本地对照。使用备用 ViT INT8 时，以 `vit-int8-onnx` 重新导出模型目录，并
+设置 `SHAREO_IMAGE_BACKEND=vit-int8-onnx` 与 `SHAREO_IMAGE_SEARCH_SCORE_THRESHOLD=0.39`。
+保留 PyTorch 但启用单路推理时，设 `SHAREO_IMAGE_BACKEND=torch` 和阈值 `0.39`，
+模型目录可指向已有 RN50 产物，PyTorch 路径不会读取该目录。
+回到原版时在同一 Compose 项目只传基础配置，重建 app/AI 容器，再运行索引对账补齐期间变更。
+短测完使用该项目的 `stop`，保留卷供检查。
+
+### 使用私有 R2 桶
+
+先创建独立的 R2 Standard 私有桶，生成仅限该桶读写的 S3 凭据。将下列变量写入
+`.local/shareo/compose/r2.env`，权限设为 `0600`。端点填 S3 主机名，例如
+`account-id.r2.cloudflarestorage.com`，省略协议和路径。
+
+- `SHAREO_R2_ENDPOINT` 与 `SHAREO_R2_BUCKET`
+- `SHAREO_MINIO_ACCESS_KEY` 与 `SHAREO_MINIO_SECRET_KEY`，值分别为 R2 的 Access Key ID 与 Secret Access Key
+
+采用独立项目、应用端口和卷前缀试跑，避免测试数据库中的图片路径指向已有 MinIO 项目。
+第二个环境文件使 R2 的凭据覆盖同名的本地 MinIO 凭据。
+
+```bash
+shareo_r2() {
+  SHAREO_ORBSTACK_APP_PORT=18081 SHAREO_ORBSTACK_VOLUME_PREFIX=shareo-r2-test \
+  docker compose --project-name shareo-r2-test \
+    --env-file .local/shareo/compose/.env --env-file "${SHAREO_R2_ENV_FILE:-.local/shareo/compose/r2.env}" \
+    -f deploy/compose.orbstack.yaml -f deploy/compose.low-memory.yaml \
+    -f deploy/compose.r2.yaml "$@"
+}
+
+shareo_r2 config --services
+shareo_r2 up --detach --build --wait
+```
+
+服务清单应包含 Go、AI、Redis、PostgreSQL 和初始化服务。通过 ShareO 上传并审核合成图片，
+验证原图、缩略图和搜图索引。使用 `shareo_r2 stop` 暂停试跑。
+ShareO 将 R2 请求和上传字节记在 PostgreSQL 中。每个端点和桶累计最多
+20,000 次 A 类请求、200,000 次 B 类请求、2 GB 上传数据，并限制同时打开的 R2 连接数。
+额度跨重启保留，达到上限或计数不可用时拒绝访问，删除与中止分片上传仍可用于清理。
+保留该数据库及计数表，同一个桶只交给一个 ShareO 数据库控制。控制台、其他客户端和
+其他桶产生的用量须另行核对。
+
+替换已有部署的对象存储前，先迁移对象并核对对象键，再停止旧项目的 MinIO。
+
 ## 索引运维
 
 ```bash

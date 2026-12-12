@@ -4,15 +4,17 @@ import (
 	"encoding/json"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 )
 
 // Hub maintains the set of active WebSocket connections, indexed by userID.
 // A single user may have multiple connections (phone + desktop).
 type Hub struct {
-	mu       sync.RWMutex
-	conns    map[int64]map[*Client]bool // userID → set of connections
-	register chan registration
-	pumps    sync.WaitGroup
+	mu          sync.RWMutex
+	conns       map[int64]map[*Client]bool // userID → set of connections
+	onlineEpoch atomic.Uint64
+	register    chan registration
+	pumps       sync.WaitGroup
 
 	// stop signals the Hub to shut down.
 	stop     chan struct{}
@@ -63,10 +65,14 @@ func (h *Hub) addClient(req registration) {
 		return
 	default:
 	}
+	wasOffline := len(h.conns[c.userID]) == 0
 	if h.conns[c.userID] == nil {
 		h.conns[c.userID] = make(map[*Client]bool)
 	}
 	h.conns[c.userID][c] = true
+	if wasOffline {
+		h.onlineEpoch.Add(1)
+	}
 	h.mu.Unlock()
 
 	if req.startPumps {
@@ -134,8 +140,15 @@ func (h *Hub) Unregister(c *Client) {
 		delete(clients, c)
 		if len(clients) == 0 {
 			delete(h.conns, c.userID)
+			h.onlineEpoch.Add(1)
 		}
 	}
+}
+
+// OnlineEpoch returns a monotonically increasing counter bumped whenever any
+// user transitions between offline and online in this Hub.
+func (h *Hub) OnlineEpoch() uint64 {
+	return h.onlineEpoch.Load()
 }
 
 // SendToUsers delivers a message to all online connections of the given users.
