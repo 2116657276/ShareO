@@ -8,7 +8,7 @@ import (
 )
 
 type BotTaskPublisher interface {
-	PublishBotTask(context.Context, int64, int64) error
+	PublishBotTask(ctx context.Context, conversationID, messageID int64, replay bool) error
 }
 
 // AIBridge keeps Redis/AI latency and failure outside the chat write path. In
@@ -37,7 +37,7 @@ func (b *AIBridge) PublishBotTask(conversationID, messageID int64) {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		if err := b.publisher.PublishBotTask(ctx, conversationID, messageID); err != nil {
+		if err := b.publisher.PublishBotTask(ctx, conversationID, messageID, false); err != nil {
 			slog.Warn("bot task publish failed after message commit",
 				"conversation_id", conversationID, "message_id", messageID, "err", err)
 		}
@@ -129,7 +129,7 @@ func (b *AIBridge) publishPending(ctx context.Context) {
 			return
 		}
 		publishCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		err := b.publisher.PublishBotTask(publishCtx, task.ConversationID, task.MessageID)
+		err := b.publisher.PublishBotTask(publishCtx, task.ConversationID, task.MessageID, task.Status == "published")
 		cancel()
 		if err != nil {
 			slog.Warn("bot outbox publish failed", "outbox_id", task.ID, "conversation_id", task.ConversationID, "message_id", task.MessageID, "err", err)

@@ -27,27 +27,29 @@ const (
 
 // Client represents a single WebSocket connection.
 type Client struct {
-	hub        *Hub
-	conn       *websocket.Conn
-	userID     int64
-	send       chan []byte
-	done       chan struct{}
-	presenceMu sync.Mutex
-	onPulse    func(int64)
-	onClose    func(int64)
-	closeOnce  sync.Once
+	hub             *Hub
+	conn            *websocket.Conn
+	userID          int64
+	sessionDeadline func() time.Time
+	send            chan []byte
+	done            chan struct{}
+	presenceMu      sync.Mutex
+	onPulse         func(int64)
+	onClose         func(int64)
+	closeOnce       sync.Once
 }
 
 // NewClient wraps an upgraded WebSocket connection as a Client.
-func NewClient(hub *Hub, conn *websocket.Conn, userID int64, onPulse, onClose func(int64)) *Client {
+func NewClient(hub *Hub, conn *websocket.Conn, userID int64, sessionDeadline func() time.Time, onPulse, onClose func(int64)) *Client {
 	return &Client{
-		hub:     hub,
-		conn:    conn,
-		userID:  userID,
-		send:    make(chan []byte, sendBufSize),
-		done:    make(chan struct{}),
-		onPulse: onPulse,
-		onClose: onClose,
+		hub:             hub,
+		conn:            conn,
+		userID:          userID,
+		sessionDeadline: sessionDeadline,
+		send:            make(chan []byte, sendBufSize),
+		done:            make(chan struct{}),
+		onPulse:         onPulse,
+		onClose:         onClose,
 	}
 }
 
@@ -78,14 +80,29 @@ func (c *Client) readPump() {
 // writePump writes messages from the send channel to the WebSocket connection.
 // It also sends periodic ping messages to keep the connection alive.
 func (c *Client) writePump() {
+	// Only this writer can send application data. Pause writes at the
+	// deadline until we know whether a REST request renewed the session.
+	end := c.sessionDeadline()
+	expiry := time.NewTimer(time.Until(end))
+	defer expiry.Stop()
 	ticker := time.NewTicker(pingPeriod)
 	defer func() {
 		ticker.Stop()
 		c.shutdown()
 	}()
 
+	if !time.Now().Before(end) {
+		return
+	}
 	c.pulse()
 	for {
+		if !time.Now().Before(end) {
+			end = c.sessionDeadline()
+			if !time.Now().Before(end) {
+				return
+			}
+			expiry.Reset(time.Until(end))
+		}
 		select {
 		case <-c.done:
 			return
@@ -94,20 +111,30 @@ func (c *Client) writePump() {
 		select {
 		case <-c.done:
 			return
+		case <-expiry.C:
+			continue
 		case message := <-c.send:
-			c.conn.SetWriteDeadline(time.Now().Add(writeWait))
+			c.conn.SetWriteDeadline(writeDeadline(end))
 			if err := c.conn.WriteMessage(websocket.TextMessage, message); err != nil {
 				return
 			}
 
 		case <-ticker.C:
-			c.conn.SetWriteDeadline(time.Now().Add(writeWait))
+			c.conn.SetWriteDeadline(writeDeadline(end))
 			if err := c.conn.WriteMessage(websocket.PingMessage, nil); err != nil {
 				return
 			}
 			c.pulse()
 		}
 	}
+}
+
+func writeDeadline(end time.Time) time.Time {
+	deadline := time.Now().Add(writeWait)
+	if end.Before(deadline) {
+		return end
+	}
+	return deadline
 }
 
 func (c *Client) pulse() {

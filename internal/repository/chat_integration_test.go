@@ -313,6 +313,42 @@ func TestBotTaskOutboxIsWrittenWithMessageAndCanBeReplayed(t *testing.T) {
 	if task.Status != "published" || task.Attempts != 1 {
 		t.Fatalf("replayed task=%+v", task)
 	}
+	checkDue := func(want bool) {
+		t.Helper()
+		rows, err := repo.ListPendingBotTasks(ctx, 100)
+		if err != nil {
+			t.Fatal(err)
+		}
+		found := false
+		for _, r := range rows {
+			if r.ID == task.ID {
+				found = true
+			}
+		}
+		if found != want {
+			t.Fatalf("published task due=%v want %v", found, want)
+		}
+	}
+	checkDue(false)
+	if _, err := db.Exec(ctx, "UPDATE bot_task_outbox SET published_at=NOW()-interval '3 minutes',next_attempt_at=NOW()-interval '1 minute' WHERE id=$1", task.ID); err != nil {
+		t.Fatal(err)
+	}
+	checkDue(true)
+	if err := repo.MarkBotTaskPublished(ctx, task.ID); err != nil {
+		t.Fatal(err)
+	}
+	checkDue(false)
+	if err := repo.MarkBotTaskDropped(ctx, message.ID, "test"); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.MarkBotTaskPublished(ctx, task.ID); err != nil {
+		t.Fatal(err)
+	}
+	var final string
+	if err := db.QueryRow(ctx, "SELECT status FROM bot_task_outbox WHERE id=$1", task.ID).Scan(&final); err != nil || final != "dropped" {
+		t.Fatalf("terminal state=%q err=%v", final, err)
+	}
+
 }
 
 func TestChatRepositoryIntegration(t *testing.T) {

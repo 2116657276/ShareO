@@ -216,6 +216,9 @@ func (h *UploadHandler) ServeImage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Require a visibility check before browsers reuse even an ETag match.
+	w.Header().Set("Cache-Control", "private, no-cache, must-revalidate")
+
 	// Serve from immutable hot-image cache (after visibility verification) with 0 R2 reads.
 	if cachedImg, hit := upload.LookupHotImage(objectName); hit {
 		etag := formatETag(cachedImg.ETag)
@@ -223,7 +226,6 @@ func (h *UploadHandler) ServeImage(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("ETag", etag)
 		}
 		w.Header().Set("X-Content-Type-Options", "nosniff")
-		w.Header().Set("Cache-Control", "public, max-age=86400, immutable")
 		if etag != "" && etagMatches(r.Header.Get("If-None-Match"), etag) {
 			w.WriteHeader(http.StatusNotModified)
 			return
@@ -255,7 +257,6 @@ func (h *UploadHandler) ServeImage(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("ETag", etag)
 		}
 		w.Header().Set("X-Content-Type-Options", "nosniff")
-		w.Header().Set("Cache-Control", "public, max-age=86400, immutable")
 		if etag != "" && etagMatches(r.Header.Get("If-None-Match"), etag) {
 			w.WriteHeader(http.StatusNotModified)
 			return
@@ -286,7 +287,6 @@ func (h *UploadHandler) ServeImage(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("ETag", etag)
 	}
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("Cache-Control", "public, max-age=86400, immutable")
 	if etag != "" && etagMatches(r.Header.Get("If-None-Match"), etag) {
 		w.WriteHeader(http.StatusNotModified)
 		return

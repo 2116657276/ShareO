@@ -173,6 +173,10 @@ shareo_lowmem exec -T ai-service python -m app.commands.reconcile_index --apply
 
 在 VPS 上使用该部署的项目名和配置文件检查 `docker compose ps --all`。确认 PostgreSQL 初始化退出码为 0、长驻服务健康、实际容器镜像与清单匹配、挂载的两份模型清单哈希一致。Go 的 `/healthz` 从宿主机的回环端口检查。AI 的 `/readyz` 从容器内检查，预期 Redis 和 PostgreSQL 均为 `connected`。若使用私有 HTTPS 代理，用配置的主机名和受信任证书验证首页及 `/healthz`。
 
+低内存发布明确设置 `SHAREO_AUTH_L1_TTL_SEC=0`。验收时用同一会话验证 REST、WebSocket 以及登录到期后的拒绝访问。用测试帖检查 WebP 各尺寸、带 ETag 的 304 和撤帖后的 404。旧版返回的图片可能仍在客户端缓存一天。
+
+仅更新应用且数据库结构兼容时，先保留上一版四层配置、镜像摘要、模型清单和环境文件引用，核对回退镜像在本机可用。沿用原项目名、数据卷和私有 R2 配置，仅对变更服务执行 `up -d --no-deps --no-build`。回退时切回上一版的四层配置与模型目录，对同一组服务重复操作，复查实际镜像、登录、图搜、Bot 和图片读取。不要启动初始化服务或切换到开发版 MinIO。
+
 2026-12-12 的 VPS 核对覆盖 `82c79cb`。五个服务的镜像匹配发布清单，图像后端为 `vit-int8-onnx`、搜图阈值为 `0.39`，文本编码器为 FP32 BGE。两份已挂载的模型清单哈希匹配。Go、AI 和私有 HTTPS 探针通过。浏览器 WebP 上传和缩略图、搜索、Bot、外部 LLM、R2 读写、负载下的内存峰值与搜索 P95 仍待业务验收。
 
 ### 使用私有 R2 桶
@@ -226,7 +230,7 @@ make reconcile-index APPLY=1
 |---|---|---|
 | 页面或图片 404 | Go 日志、MinIO health、对象键 | 确认 MinIO 和 Go 图片代理；数据库记录不等于对象可读 |
 | 语义搜图 503 | `/readyz/image-search`、PostgreSQL pgvector | 等待模型预热，确认 pgvector 表和 index consumer |
-| Bot 不回复 | `/readyz/rag`、AI 日志、`bot_tasks`、`bot_task_outbox` | 核对 LLM、Go 与 AI 的内部令牌、队列待处理记录和 outbox。Go 重启会重扫未发布任务，Worker 会重领未 ACK 的任务。 |
+| Bot 不回复 | `/readyz/rag`、AI 日志、`bot_tasks`、`bot_task_outbox` | 核对 LLM、Go 与 AI 的内部令牌、队列待处理记录和 outbox。Go 会重扫未发布任务，每两分钟复查未完成的已发布任务，队列记录丢失时补发。Worker 会重领未 ACK 的任务。 |
 | Agent 不可用 | `/readyz/agent`、LLM 配置、两个 consumer 状态 | 先确认默认 RAG 和普通私聊仍可用，再核对 Agent 开关、模型、向量存储与内部接口。 |
 | 普通消息已落库但无实时推送 | Redis、WebSocket、`after_id` | REST 数据仍是真相；恢复 Redis 后重新连接并补偿 |
 | 评论提交或点赞报 `like_count` 不存在 | `comments.like_count`、`comment_likes` | 确认使用 `migrations/postgres/001_schema.sql` 初始化的全新 PostgreSQL 数据库；应用启动不会自动迁移 |

@@ -83,7 +83,7 @@ func TestHubConcurrentLifecycleNoGoroutineLeak(t *testing.T) {
 		if err != nil {
 			return
 		}
-		NewClient(hub, conn, 1, nil, func(int64) { closed.Add(1) }).Start()
+		NewClient(hub, conn, 1, func() time.Time { return time.Now().Add(time.Hour) }, nil, func(int64) { closed.Add(1) }).Start()
 		ready <- struct{}{}
 	}))
 	t.Cleanup(server.Close)
@@ -205,4 +205,55 @@ func TestHubOnlineEpochTransitions(t *testing.T) {
 	if got := hub.OnlineEpoch(); got != e1+1 {
 		t.Fatalf("after last disconnect: epoch=%d, want %d", got, e1+1)
 	}
+}
+
+func TestWebSocketSessionExpiresDespitePongs(t *testing.T) {
+	hub := NewHub()
+	defer hub.Stop()
+	expiry := make(chan time.Time, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		up := websocket.Upgrader{}
+		conn, err := up.Upgrade(w, r, nil)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		end := time.Now().Add(600 * time.Millisecond)
+		// First login window ends early. Simulate one HTTP renewal, then expiry.
+		first := true
+		NewClient(hub, conn, 1, func() time.Time {
+			if first {
+				first = false
+				return end.Add(-400 * time.Millisecond)
+			}
+			return end
+		}, nil, nil).Start()
+		expiry <- end
+	}))
+	defer server.Close()
+	c, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	end := <-expiry
+	hub.SendToUsers([]int64{1}, map[string]string{"type": "before"})
+	c.SetReadDeadline(end.Add(time.Second))
+	if _, _, err := c.ReadMessage(); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 5; i++ {
+		if err := c.WriteControl(websocket.PongMessage, nil, end); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(60 * time.Millisecond)
+	}
+	hub.SendToUsers([]int64{1}, map[string]string{"type": "after-renewal"})
+	if _, _, err := c.ReadMessage(); err != nil {
+		t.Fatalf("renewed socket closed: %v", err)
+	}
+	if _, _, err := c.ReadMessage(); err == nil || time.Now().Before(end) || time.Since(end) > 700*time.Millisecond {
+		t.Fatalf("expected expiry at %v, got %v at %v", end, err, time.Now())
+	}
+	eventually(t, func() bool { return !hub.IsOnline(1) })
 }

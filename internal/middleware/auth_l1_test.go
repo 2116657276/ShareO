@@ -14,6 +14,8 @@ import (
 )
 
 func TestAuthL1CacheHitRevocationAndRefreshThrottling(t *testing.T) {
+	repository.SetAuthL1TTL(20 * time.Second)
+	t.Cleanup(repository.ReloadAuthL1TTL)
 	repository.ClearAuthL1Cache()
 	t.Cleanup(repository.ClearAuthL1Cache)
 
@@ -112,6 +114,8 @@ func TestAuthRefreshThrottleTriggersAfterOneThirdTTL(t *testing.T) {
 }
 
 func TestAuthL1DoesNotCacheRedisOutage(t *testing.T) {
+	repository.SetAuthL1TTL(20 * time.Second)
+	t.Cleanup(repository.ReloadAuthL1TTL)
 	repository.ClearAuthL1Cache()
 	t.Cleanup(repository.ClearAuthL1Cache)
 
@@ -136,6 +140,8 @@ func TestAuthL1DoesNotCacheRedisOutage(t *testing.T) {
 }
 
 func TestAuthL1SkipsPopulateOnConcurrentRevocation(t *testing.T) {
+	repository.SetAuthL1TTL(20 * time.Second)
+	t.Cleanup(repository.ReloadAuthL1TTL)
 	repository.ClearAuthL1Cache()
 	t.Cleanup(repository.ClearAuthL1Cache)
 
@@ -163,5 +169,38 @@ func TestAuthL1SkipsPopulateOnConcurrentRevocation(t *testing.T) {
 	}
 	if _, ok := repository.LookupAuthL1(token, time.Now()); ok {
 		t.Fatal("concurrently revoked token must NOT be inserted into L1 cache")
+	}
+}
+
+func TestStrictAuthRechecksAfterSuccessfulRequest(t *testing.T) {
+	oldGet, oldVer, oldRefresh := loginTokenLookup, sessionVersionLookup, loginTokenRefresher
+	t.Cleanup(func() {
+		loginTokenLookup, sessionVersionLookup, loginTokenRefresher = oldGet, oldVer, oldRefresh
+		repository.ClearAuthL1Cache()
+		repository.ReloadAuthL1TTL()
+	})
+	token, err := jwt.GenerateToken(709, "strict", "user", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/auth/me", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	sessionVersionLookup = func(context.Context, int64) (int64, error) { return 1, nil }
+	for _, setting := range []string{"", "0", "invalid"} {
+		t.Setenv("SHAREO_AUTH_L1_TTL_SEC", setting)
+		repository.ReloadAuthL1TTL()
+		loginTokenLookup = func(context.Context, int64) (string, error) { return token, nil }
+		loginTokenRefresher = func(context.Context, int64, time.Duration) error { return nil }
+		if _, _, err := AuthenticateRequest(req, true); err != nil {
+			t.Fatal(err)
+		}
+		loginTokenRefresher = func(context.Context, int64, time.Duration) error { return errors.New("redis down") }
+		if _, _, err := AuthenticateRequest(req, true); !errors.Is(err, ErrSessionUnavailable) {
+			t.Fatalf("setting %q accepted refresh outage: %v", setting, err)
+		}
+		loginTokenLookup = func(context.Context, int64) (string, error) { return "", errors.New("redis down") }
+		if _, _, err := AuthenticateRequest(req, false); !errors.Is(err, ErrSessionUnavailable) {
+			t.Fatalf("setting %q accepted lookup outage: %v", setting, err)
+		}
 	}
 }

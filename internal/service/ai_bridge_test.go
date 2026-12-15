@@ -54,7 +54,7 @@ type fakeBotPublisher struct {
 	err   error
 }
 
-func (p *fakeBotPublisher) PublishBotTask(_ context.Context, conversationID, messageID int64) error {
+func (p *fakeBotPublisher) PublishBotTask(_ context.Context, conversationID, messageID int64, _ bool) error {
 	p.calls <- [2]int64{conversationID, messageID}
 	return p.err
 }

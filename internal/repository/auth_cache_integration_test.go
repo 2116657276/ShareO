@@ -32,6 +32,8 @@ func openTestRedisForAuth(t *testing.T) *redis.Client {
 }
 
 func TestAuthRevokeSubscriberReconnectsAndClearsL1(t *testing.T) {
+	SetAuthL1TTL(20 * time.Second)
+	t.Cleanup(ReloadAuthL1TTL)
 	client := openTestRedisForAuth(t)
 	prevRDB := RDB
 	prevBase := authRevokeReconnectBaseDelay
@@ -117,6 +119,8 @@ func TestAuthRevokeSubscriberReconnectsAndClearsL1(t *testing.T) {
 }
 
 func TestCacheAndDeleteLoginTokenClearL1AfterRedisOp(t *testing.T) {
+	SetAuthL1TTL(20 * time.Second)
+	t.Cleanup(ReloadAuthL1TTL)
 	client := openTestRedisForAuth(t)
 	prevRDB := RDB
 	RDB = client
@@ -153,5 +157,38 @@ func TestCacheAndDeleteLoginTokenClearL1AfterRedisOp(t *testing.T) {
 	PutAuthL1IfUnchanged(genBeforeDel, "new-tok", &jwt.Claims{UserID: 901}, 1, now, now)
 	if _, ok := LookupAuthL1("new-tok", time.Now()); ok {
 		t.Fatal("stale PutAuthL1IfUnchanged must be rejected after DeleteLoginToken")
+	}
+}
+
+func TestLoginDeadlineTracksOnlyMatchingSession(t *testing.T) {
+	client := openTestRedisForAuth(t)
+	prev := RDB
+	RDB = client
+	t.Cleanup(func() { RDB = prev })
+	ctx := context.Background()
+	id := time.Now().UnixNano()
+	key := loginCacheKey(id)
+	defer client.Del(ctx, key)
+	if err := client.Set(ctx, key, "first", time.Minute).Err(); err != nil {
+		t.Fatal(err)
+	}
+	end := LoginDeadline(ctx, id, "first")
+	if left := time.Until(end); left < 55*time.Second || left > time.Minute {
+		t.Fatalf("deadline %v", left)
+	}
+	if !LoginDeadline(ctx, id, "other").IsZero() {
+		t.Fatal("replaced token accepted")
+	}
+	if err := client.Expire(ctx, key, 2*time.Minute).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if !LoginDeadline(ctx, id, "first").After(end) {
+		t.Fatal("renewal ignored")
+	}
+	if err := client.Del(ctx, key).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if !LoginDeadline(ctx, id, "first").IsZero() {
+		t.Fatal("missing session accepted")
 	}
 }

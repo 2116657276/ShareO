@@ -14,6 +14,7 @@ import (
 	"github.com/zhoujianlin/ShareO/internal/middleware"
 	"github.com/zhoujianlin/ShareO/internal/model"
 	"github.com/zhoujianlin/ShareO/internal/pkg/response"
+	"github.com/zhoujianlin/ShareO/internal/repository"
 	"github.com/zhoujianlin/ShareO/internal/service"
 	"github.com/zhoujianlin/ShareO/internal/ws"
 )
@@ -53,8 +54,8 @@ func (h *ChatHandler) originAllowed(r *http.Request) bool {
 }
 
 func (h *ChatHandler) ServeWS(w http.ResponseWriter, r *http.Request) {
-	claims, _, err := middleware.AuthenticateRequest(r, true)
-	if err != nil {
+	claims, token, err := middleware.AuthenticateRequest(r, true)
+	if err != nil || claims.ExpiresAt == nil || !time.Now().Before(claims.ExpiresAt.Time) {
 		response.Unauthorized(w, "登录已失效，请重新登录")
 		return
 	}
@@ -84,7 +85,19 @@ func (h *ChatHandler) ServeWS(w http.ResponseWriter, r *http.Request) {
 			slog.Warn("failed to clear websocket presence", "user_id", userID, "err", err)
 		}
 	}
-	client := ws.NewClient(h.hub, conn, claims.UserID, pulse, offline)
+	deadline := func() time.Time {
+		if !time.Now().Before(claims.ExpiresAt.Time) {
+			return time.Time{}
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		loginEnd := repository.LoginDeadline(ctx, claims.UserID, token)
+		if loginEnd.Before(claims.ExpiresAt.Time) {
+			return loginEnd
+		}
+		return claims.ExpiresAt.Time
+	}
+	client := ws.NewClient(h.hub, conn, claims.UserID, deadline, pulse, offline)
 	client.Start()
 }
 

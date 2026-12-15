@@ -36,7 +36,7 @@ const (
 	authRevokeChannel   = "auth:revoke"
 
 	defaultAuthL1MaxEntries = 4096
-	defaultAuthL1TTL        = 20 * time.Second
+	defaultAuthL1TTL        = 0 // Strict session checks unless explicitly opted into L1.
 	defaultForcePGWindow    = 60 * time.Second
 )
 
@@ -272,6 +272,9 @@ func (c *authL1Cache) removeElementLocked(elem *list.Element) {
 
 // LookupAuthL1 returns a cached verified session entry if present and unexpired.
 func LookupAuthL1(token string, now time.Time) (*AuthL1Entry, bool) {
+	if authL1TTL() <= 0 {
+		return nil, false
+	}
 	return defaultAuthL1.lookup(token, now)
 }
 
@@ -447,6 +450,23 @@ func GetLoginToken(ctx context.Context, userID int64) (string, error) {
 	return val, nil
 }
 
+// LoginDeadline reads the matching session and remaining TTL together.
+// WebSocket liveness must not extend the sliding HTTP login window.
+func LoginDeadline(ctx context.Context, userID int64, token string) time.Time {
+	if RDB == nil || token == "" {
+		return time.Time{}
+	}
+	key := loginCacheKey(userID)
+	start := time.Now()
+	pipe := RDB.TxPipeline()
+	current := pipe.Get(ctx, key)
+	ttl := pipe.PTTL(ctx, key)
+	if _, err := pipe.Exec(ctx); err != nil || current.Val() != token || ttl.Val() <= 0 {
+		return time.Time{}
+	}
+	return start.Add(ttl.Val())
+}
+
 // DeleteLoginToken removes the login cache entry, effectively logging the user out.
 // Local L1 is evicted both before and after Redis deletion so concurrent reads
 // cannot repopulate stale tokens; if Redis deletion fails, the user is marked
@@ -471,8 +491,12 @@ func RefreshLoginToken(ctx context.Context, userID int64, ttl time.Duration) err
 	if RDB == nil {
 		return fmt.Errorf("%w: redis not initialized", ErrSessionStoreUnavailable)
 	}
-	if err := RDB.Expire(ctx, loginCacheKey(userID), ttl).Err(); err != nil {
+	ok, err := RDB.Expire(ctx, loginCacheKey(userID), ttl).Result()
+	if err != nil {
 		return fmt.Errorf("%w: %v", ErrSessionStoreUnavailable, err)
+	}
+	if !ok {
+		return redis.Nil
 	}
 	return nil
 }

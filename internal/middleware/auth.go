@@ -83,6 +83,8 @@ func AuthenticateRequest(r *http.Request, refresh bool) (*jwt.Claims, string, er
 		if refresh && shouldRefreshLoginTTL(entry.LastRefreshedAt, now, repository.LoginCacheTTL) {
 			if err := loginTokenRefresher(r.Context(), entry.Claims.UserID, repository.LoginCacheTTL); err != nil {
 				slog.Warn("failed to refresh login TTL", "user_id", entry.Claims.UserID, "err", err)
+				repository.RevokeLocalAuthUser(entry.Claims.UserID)
+				return nil, "", ErrSessionUnavailable
 			} else {
 				repository.MarkAuthL1Refreshed(token, now)
 			}
@@ -118,6 +120,10 @@ func AuthenticateRequest(r *http.Request, refresh bool) (*jwt.Claims, string, er
 	if refresh {
 		if err := loginTokenRefresher(r.Context(), claims.UserID, repository.LoginCacheTTL); err != nil {
 			slog.Warn("failed to refresh login TTL", "user_id", claims.UserID, "err", err)
+			if errors.Is(err, redis.Nil) {
+				return nil, "", ErrExpiredSession
+			}
+			return nil, "", ErrSessionUnavailable
 		} else {
 			refreshedAt = now
 		}

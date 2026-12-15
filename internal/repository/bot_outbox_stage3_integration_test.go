@@ -5,6 +5,7 @@ package repository
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -17,7 +18,7 @@ func TestStage33BotHistoryBeforeLimitAndOutboxOrderingCleanup(t *testing.T) {
 	repo := NewChatRepo(pool)
 
 	user := insertIntegrationUser(t, ctx, pool, model.User{
-		Username:     "stage33_user",
+		Username:     fmt.Sprintf("st33_%d", time.Now().UnixNano()),
 		PasswordHash: "hash",
 		Status:       model.UserStatusActive,
 	})
@@ -83,6 +84,10 @@ func TestStage33BotHistoryBeforeLimitAndOutboxOrderingCleanup(t *testing.T) {
 	replyMsg, created, err := repo.CreateBotReply(ctx, target.ID, conv.ID, "answer to target", nil)
 	if err != nil || !created || replyMsg == nil {
 		t.Fatalf("CreateBotReply(target): msg=%v created=%v err=%v", replyMsg, created, err)
+	}
+	again, duplicate, err := repo.CreateBotReply(ctx, target.ID, conv.ID, "replayed", nil)
+	if err != nil || duplicate || again == nil || again.ID != replyMsg.ID {
+		t.Fatalf("repeat callback created=%v msg=%v err=%v", duplicate, again, err)
 	}
 	var status string
 	if err := pool.QueryRow(ctx, `SELECT status FROM bot_task_outbox WHERE message_id = $1`, target.ID).Scan(&status); err != nil {

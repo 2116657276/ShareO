@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/zhoujianlin/ShareO/internal/pkg/jwt"
 )
@@ -14,6 +15,8 @@ func allowTestSession(t *testing.T, token string) {
 	t.Helper()
 	previous := loginTokenLookup
 	previousVersion := sessionVersionLookup
+	previousRefresh := loginTokenRefresher
+	loginTokenRefresher = func(context.Context, int64, time.Duration) error { return nil }
 	loginTokenLookup = func(context.Context, int64) (string, error) {
 		return token, nil
 	}
@@ -21,6 +24,7 @@ func allowTestSession(t *testing.T, token string) {
 	t.Cleanup(func() {
 		loginTokenLookup = previous
 		sessionVersionLookup = previousVersion
+		loginTokenRefresher = previousRefresh
 	})
 }
 

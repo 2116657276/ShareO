@@ -89,3 +89,54 @@ func TestSafeTrimStreamRealRedis7Integration(t *testing.T) {
 		t.Fatalf("remaining entries = %v, want [%s %s]", entries, id2, id3)
 	}
 }
+
+func TestBotReplayRepairsLostEntryWithoutDuplicatingLiveWork(t *testing.T) {
+	url := os.Getenv("SHAREO_TEST_REDIS_URL")
+	if url == "" {
+		t.Skip("requires test Redis")
+	}
+	opts, err := redis.ParseURL(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rdb := redis.NewClient(opts)
+	defer rdb.Close()
+	ctx := context.Background()
+	stream := fmt.Sprintf("shareo:test:bot:%d", time.Now().UnixNano())
+	defer rdb.Del(ctx, stream, stream+":delivery:42")
+	q := New(rdb)
+	publish := func() string {
+		t.Helper()
+		if err := q.publishBotTask(ctx, stream, 7, 42, true); err != nil {
+			t.Fatal(err)
+		}
+		rows, err := rdb.XRange(ctx, stream, "-", "+").Result()
+		if err != nil || len(rows) != 1 || rows[0].Values["message_id"] != "42" || rows[0].Values["conversation_id"] != "7" {
+			t.Fatalf("rows=%v err=%v", rows, err)
+		}
+		return rows[0].ID
+	}
+	legacy, err := rdb.XAdd(ctx, &redis.XAddArgs{Stream: stream, Values: map[string]any{"message_id": "42", "conversation_id": "7"}}).Result()
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := publish()
+	if id != legacy {
+		t.Fatal("legacy stream entry duplicated")
+	}
+	if err := rdb.XGroupCreate(ctx, stream, ConsumerGroup, "0").Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := rdb.XReadGroup(ctx, &redis.XReadGroupArgs{Group: ConsumerGroup, Consumer: "slow", Streams: []string{stream, ">"}, Block: -1}).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if publish() != id {
+		t.Fatal("duplicated in-flight job")
+	}
+	if err := rdb.XDel(ctx, stream, id).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if next := publish(); next == id || publish() != next {
+		t.Fatal("lost job not repaired exactly once")
+	}
+}

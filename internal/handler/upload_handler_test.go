@@ -46,6 +46,8 @@ func withWildcardParam(req *http.Request, wildcard string) *http.Request {
 }
 
 func TestServeImageSetsHeadersAndSupports304(t *testing.T) {
+	upload.ClearImageCaches()
+	t.Cleanup(upload.ClearImageCaches)
 	payload := "webp-binary-bytes"
 	h := NewUploadHandler(nil)
 	h.isApprovedImage = func(context.Context, string) (bool, error) { return true, nil }
@@ -62,6 +64,16 @@ func TestServeImageSetsHeadersAndSupports304(t *testing.T) {
 		"posts/medium/2026/01/01/a.webp",
 	)
 	rec := httptest.NewRecorder()
+	h.statImage = func(context.Context, string) (*minio.ObjectInfo, error) {
+		return &minio.ObjectInfo{ETag: "abc123"}, nil
+	}
+	head := httptest.NewRecorder()
+	headReq := req.Clone(req.Context())
+	headReq.Method = http.MethodHead
+	h.ServeImage(head, headReq)
+	if head.Code != 200 {
+		t.Fatalf("HEAD status %d", head.Code)
+	}
 	h.ServeImage(rec, req)
 
 	if rec.Code != http.StatusOK {
@@ -88,6 +100,11 @@ func TestServeImageSetsHeadersAndSupports304(t *testing.T) {
 	req304.Header.Set("If-None-Match", `"abc123"`)
 	rec304 := httptest.NewRecorder()
 	h.ServeImage(rec304, req304)
+	for _, res := range []*httptest.ResponseRecorder{head, rec, rec304} {
+		if got := res.Header().Get("Cache-Control"); got != "private, no-cache, must-revalidate" {
+			t.Fatalf("status %d Cache-Control %q", res.Code, got)
+		}
+	}
 	if rec304.Code != http.StatusNotModified {
 		t.Fatalf("304 status = %d, want 304", rec304.Code)
 	}
@@ -290,6 +307,7 @@ func TestServeImageTwoLayerCacheAndImmediate404OnRevoke(t *testing.T) {
 	upload.InvalidateAllImageVisibility()
 	req3 := withWildcardParam(httptest.NewRequest(http.MethodGet, "/api/v1/images/"+key, nil), key)
 	rec3 := httptest.NewRecorder()
+	req3.Header.Set("If-None-Match", rec.Header().Get("ETag"))
 	h.ServeImage(rec3, req3)
 	if rec3.Code != http.StatusNotFound {
 		t.Fatalf("revoked GET status = %d, want 404", rec3.Code)

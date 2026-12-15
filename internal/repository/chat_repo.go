@@ -447,6 +447,8 @@ func (r *ChatRepo) CountPendingBotTasks(ctx context.Context, userID int64) (int6
 	return sqlcgen.New(r.db).CountPendingBotTasks(ctx, userID)
 }
 
+// Recheck nonterminal deliveries after two minutes. Redis deduplicates
+// surviving entries. Keep published_at as the first publication time.
 func (r *ChatRepo) ListPendingBotTasks(ctx context.Context, limit int) ([]model.BotTaskOutbox, error) {
 	if r.db == nil {
 		return nil, nil
@@ -455,7 +457,8 @@ func (r *ChatRepo) ListPendingBotTasks(ctx context.Context, limit int) ([]model.
 		limit = 20
 	}
 	return selectRows[model.BotTaskOutbox](ctx, r.db, `
-        SELECT * FROM bot_task_outbox WHERE status = 'pending' AND next_attempt_at <= $1
+        SELECT * FROM bot_task_outbox WHERE status IN ('pending','published') AND next_attempt_at <= $1
+        AND (status = 'pending' OR published_at <= $1 - INTERVAL '2 minutes')
         ORDER BY next_attempt_at, id LIMIT $2`, time.Now(), limit)
 }
 
@@ -463,7 +466,9 @@ func (r *ChatRepo) MarkBotTaskPublished(ctx context.Context, taskID int64) error
 	if r.db == nil {
 		return nil
 	}
-	_, err := r.db.Exec(ctx, "UPDATE bot_task_outbox SET status = 'published', published_at = $2 WHERE id = $1 AND status = 'pending'", taskID, time.Now())
+	_, err := r.db.Exec(ctx, `UPDATE bot_task_outbox SET status = 'published',
+        published_at = COALESCE(published_at, NOW()), next_attempt_at = NOW() + INTERVAL '2 minutes'
+        WHERE id = $1 AND status IN ('pending','published')`, taskID)
 	return err
 }
 
@@ -472,7 +477,7 @@ func (r *ChatRepo) MarkBotTaskFailed(ctx context.Context, taskID int64, publishE
 		return nil
 	}
 	task, err := selectRow[model.BotTaskOutbox](ctx, r.db, "SELECT * FROM bot_task_outbox WHERE id = $1", taskID)
-	if err != nil || task.Status != "pending" {
+	if err != nil || (task.Status != "pending" && task.Status != "published") {
 		return err
 	}
 	attempts := task.Attempts + 1
@@ -483,7 +488,7 @@ func (r *ChatRepo) MarkBotTaskFailed(ctx context.Context, taskID int64, publishE
 	}
 	_, err = r.db.Exec(ctx, `
         UPDATE bot_task_outbox SET attempts = $2, next_attempt_at = $3, last_error = $4
-        WHERE id = $1 AND status = 'pending'`, taskID, attempts, time.Now().Add(backoff), publishErr)
+        WHERE id = $1 AND status IN ('pending','published')`, taskID, attempts, time.Now().Add(backoff), publishErr)
 	return err
 }
 
