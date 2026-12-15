@@ -19,6 +19,7 @@ import (
 	"github.com/minio/minio-go/v7"
 	"golang.org/x/image/webp"
 	"golang.org/x/sync/errgroup"
+	"golang.org/x/sync/semaphore"
 )
 
 const (
@@ -40,6 +41,10 @@ type UploadResult struct {
 
 // uploadSem limits concurrent image processing to prevent OOM.
 var uploadSem = make(chan struct{}, 2)
+
+// Bound the combined source pixels during decode and resize. Two smaller
+// images can still run concurrently, and network uploads hold no pixel budget.
+var decodePixels = semaphore.NewWeighted(MaxImagePixels)
 
 var (
 	ErrInvalidImage  = errors.New("invalid image")
@@ -108,42 +113,9 @@ func ProcessAndUploadContext(ctx context.Context, reader io.Reader, size int64, 
 	mediumName := fmt.Sprintf("posts/medium/%s/%s.jpg", datePrefix, id)
 	thumbName := fmt.Sprintf("posts/thumb/%s/%s.jpg", datePrefix, id)
 
-	// Cascading decode & resize BEFORE concurrent upload:
-	// 1. Decode original -> generate medium (<=1200px) -> immediately release original bitmap
-	// 2. Zero-copy square crop from medium -> generate thumb (300x300)
-	// This cuts peak heap from ~250MB down to ~80-100MB.
-	var (
-		mediumBuf []byte
-		thumbBuf  []byte
-	)
-	srcImg, decErr := decodeImage(rs, contentType)
-	if decErr != nil {
-		return nil, fmt.Errorf("%w: 图片内容损坏或无法解码", ErrInvalidImage)
-	}
-	if srcImg != nil {
-		bounds := srcImg.Bounds()
-		w, h := bounds.Dx(), bounds.Dy()
-
-		var mediumImg image.Image
-		if w <= MediumSize && h <= MediumSize {
-			mediumImg = srcImg
-		} else {
-			mediumImg = imaging.Fit(srcImg, MediumSize, MediumSize, imaging.Lanczos)
-			// Release large original decoded bitmap before encoding/thumb generation.
-			srcImg = nil
-			if encoded, encErr := encodeJPEG(mediumImg, MediumJPEGQuality); encErr == nil {
-				mediumBuf = encoded
-			}
-		}
-
-		mb := mediumImg.Bounds()
-		cropped := squareCrop(mediumImg, mb.Dx(), mb.Dy())
-		thumbImg := imaging.Fit(cropped, ThumbSize, ThumbSize, imaging.Lanczos)
-		mediumImg = nil
-		srcImg = nil
-		if encoded, encErr := encodeJPEG(thumbImg, ThumbJPEGQuality); encErr == nil {
-			thumbBuf = encoded
-		}
+	mediumBuf, thumbBuf, err := buildVariants(ctx, rs, contentType, int64(config.Width)*int64(config.Height))
+	if err != nil {
+		return nil, err
 	}
 
 	// Reset original reader to start for upload.
@@ -400,4 +372,42 @@ func minioPutOpts(ct string) minio.PutObjectOptions {
 
 func minioRemoveOpts() minio.RemoveObjectOptions {
 	return minio.RemoveObjectOptions{}
+}
+
+func buildVariants(ctx context.Context, rs io.Reader, contentType string, pixels int64) (mediumBuf, thumbBuf []byte, err error) {
+	if err := decodePixels.Acquire(ctx, pixels); err != nil {
+		return nil, nil, err
+	}
+	defer decodePixels.Release(pixels)
+	srcImg, decErr := decodeImage(rs, contentType)
+	if decErr != nil {
+		return nil, nil, fmt.Errorf("%w: 图片内容损坏或无法解码", ErrInvalidImage)
+	}
+	if srcImg != nil {
+		bounds := srcImg.Bounds()
+		w, h := bounds.Dx(), bounds.Dy()
+
+		var mediumImg image.Image
+		if w <= MediumSize && h <= MediumSize {
+			mediumImg = srcImg
+		} else {
+			mediumImg = imaging.Fit(srcImg, MediumSize, MediumSize, imaging.Lanczos)
+			// Release large original decoded bitmap before encoding/thumb generation.
+			srcImg = nil
+			if encoded, encErr := encodeJPEG(mediumImg, MediumJPEGQuality); encErr == nil {
+				mediumBuf = encoded
+			}
+		}
+
+		mb := mediumImg.Bounds()
+		cropped := squareCrop(mediumImg, mb.Dx(), mb.Dy())
+		thumbImg := imaging.Fit(cropped, ThumbSize, ThumbSize, imaging.Lanczos)
+		mediumImg = nil
+		srcImg = nil
+		if encoded, encErr := encodeJPEG(thumbImg, ThumbJPEGQuality); encErr == nil {
+			thumbBuf = encoded
+		}
+	}
+
+	return mediumBuf, thumbBuf, nil
 }

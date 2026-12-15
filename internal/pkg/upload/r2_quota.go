@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"time"
 
-	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5"
 )
 
 const (
@@ -30,16 +32,19 @@ ON CONFLICT (endpoint, bucket) DO UPDATE SET
     upload_bytes = usage.upload_bytes + EXCLUDED.upload_bytes
 WHERE usage.class_a_requests <= $6 - EXCLUDED.class_a_requests
   AND usage.class_b_requests <= $7 - EXCLUDED.class_b_requests
-  AND usage.upload_bytes <= $8 - EXCLUDED.upload_bytes`
+  AND usage.upload_bytes <= $8 - EXCLUDED.upload_bytes
+RETURNING class_a_requests, class_b_requests, upload_bytes`
 
 type quotaDB interface {
-	Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
+	QueryRow(context.Context, string, ...any) pgx.Row
 }
 
 type r2QuotaTransport struct {
 	next             http.RoundTripper
 	db               quotaDB
 	endpoint, bucket string
+	warned           [3]atomic.Int32
+	blocked          atomic.Bool
 }
 
 func (t *r2QuotaTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -78,16 +83,46 @@ func (t *r2QuotaTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 	}
 	if writes+reads != 0 {
 		ctx, cancel := context.WithTimeout(req.Context(), 2*time.Second)
-		tag, err := t.db.Exec(ctx, reserveR2Quota, t.endpoint, t.bucket, writes, reads, bytes, r2MaxWrites, r2MaxReads, r2MaxBytes)
+		var a, b, total int64
+		err := t.db.QueryRow(ctx, reserveR2Quota, t.endpoint, t.bucket, writes, reads, bytes, r2MaxWrites, r2MaxReads, r2MaxBytes).Scan(&a, &b, &total)
 		cancel()
+		if errors.Is(err, pgx.ErrNoRows) {
+			if t.blocked.CompareAndSwap(false, true) {
+				slog.Warn("R2 quota rejected request", "method", req.Method)
+			}
+			return nil, ErrR2Unavailable
+		}
 		if err != nil {
 			return nil, fmt.Errorf("%w: %v", ErrR2Unavailable, err)
 		}
-		if tag.RowsAffected() != 1 {
-			return nil, ErrR2Unavailable
-		}
+		t.warnQuota(0, a, r2MaxWrites)
+		t.warnQuota(1, b, r2MaxReads)
+		t.warnQuota(2, total, r2MaxBytes)
 	}
 
 	forwarded = true
 	return t.next.RoundTrip(req)
+}
+
+// Counters are cumulative. Report each new level once per process and
+// dimension, even when concurrent reservations finish out of order.
+func (t *r2QuotaTransport) warnQuota(index int, used, limit int64) {
+	var level int32
+	switch {
+	case used >= limit:
+		level = 100
+	case used*100 >= limit*95:
+		level = 95
+	case used*100 >= limit*80:
+		level = 80
+	default:
+		return
+	}
+	last := &t.warned[index]
+	for old := last.Load(); old < level; old = last.Load() {
+		if last.CompareAndSwap(old, level) {
+			slog.Warn("R2 quota threshold", "resource", [...]string{"class_a", "class_b", "upload_bytes"}[index], "percent", level, "remaining", limit-used)
+			return
+		}
+	}
 }

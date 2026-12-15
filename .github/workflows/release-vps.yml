@@ -203,6 +203,7 @@ jobs:
               $s.app.image == $m.images.app and $s["ai-service"].image == $m.images.ai and
               $s["postgres-init"].image == $m.images.postgres_init and
               $s.postgres.image == $m.images.postgres and $s.redis.image == $m.images.redis and
+              $s.app.stop_grace_period == "30s" and $s["ai-service"].stop_grace_period == "30s" and
               $s.app.build == null and $s["ai-service"].build == null and
               $s.app.environment.SHAREO_AUTH_L1_TTL_SEC == "0" and
               $s.app.environment.SHAREO_R2_BUCKET == "check" and

@@ -70,41 +70,36 @@ if ! "${admin_env[@]}" psql "${admin_args[@]}" --dbname postgres --quiet --tuple
     "${admin_env[@]}" createdb "${admin_args[@]}" "$PG_DATABASE"
 fi
 
-"${admin_env[@]}" psql "${admin_args[@]}" --dbname "$PG_DATABASE" --quiet --set=ON_ERROR_STOP=1 \
+# CREATE DATABASE must stay outside the transaction. Keep role changes,
+# schema migrations and grants together, including on a lock timeout.
+cd "$PROJECT_DIR"
+"${admin_env[@]}" psql "${admin_args[@]}" --dbname "$PG_DATABASE" -X --quiet --set=ON_ERROR_STOP=1 --single-transaction -f - \
     -v app_password="$APP_PASSWORD" -v ai_password="$AI_PASSWORD" \
-    -v app_role="$APP_ROLE" -v ai_role="$AI_ROLE" <<'SQL' >/dev/null
+    -v db_name="$PG_DATABASE" -v app_role="$APP_ROLE" -v ai_role="$AI_ROLE" <<'SQL' >/dev/null
+SET LOCAL lock_timeout = '5s';
 SELECT format('CREATE ROLE %I LOGIN', :'app_role')
 WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = :'app_role');
 \gexec
 SELECT format('CREATE ROLE %I LOGIN', :'ai_role')
 WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = :'ai_role');
 \gexec
-SQL
-
-"${admin_env[@]}" psql "${admin_args[@]}" --dbname "$PG_DATABASE" --quiet --set=ON_ERROR_STOP=1 \
-    -v app_password="$APP_PASSWORD" -v ai_password="$AI_PASSWORD" \
-    -v app_role="$APP_ROLE" -v ai_role="$AI_ROLE" <<'SQL' >/dev/null
 SELECT format('ALTER ROLE %I LOGIN PASSWORD %L', :'app_role', :'app_password');
 \gexec
 SELECT format('ALTER ROLE %I LOGIN PASSWORD %L', :'ai_role', :'ai_password');
 \gexec
-SQL
 
-"${admin_env[@]}" psql "${admin_args[@]}" --dbname "$PG_DATABASE" --set=ON_ERROR_STOP=1 \
-    -f "$PROJECT_DIR/migrations/postgres/001_schema.sql" \
-    -f "$PROJECT_DIR/migrations/postgres/002_vector.sql" \
-    -f "$PROJECT_DIR/migrations/postgres/003_session_version.sql" \
-    -f "$PROJECT_DIR/migrations/postgres/004_upload_artifacts.sql" \
-    -f "$PROJECT_DIR/migrations/postgres/005_image_embedding_backends.sql" \
-    -f "$PROJECT_DIR/migrations/postgres/006_r2_usage.sql" \
-    -f "$PROJECT_DIR/migrations/postgres/007_text_chunk_fingerprints.sql" \
-    -f "$PROJECT_DIR/migrations/postgres/008_stage1_upload_and_image_indexes.sql" \
-    -f "$PROJECT_DIR/migrations/postgres/009_stage2_chat_and_hot_indexes.sql" \
-    -f "$PROJECT_DIR/migrations/postgres/010_stage3_bot_outbox_ordering.sql" \
-    -f "$PROJECT_DIR/migrations/postgres/011_stage4c_halfvec_hnsw_indexes.sql"
+\i migrations/postgres/001_schema.sql
+\i migrations/postgres/002_vector.sql
+\i migrations/postgres/003_session_version.sql
+\i migrations/postgres/004_upload_artifacts.sql
+\i migrations/postgres/005_image_embedding_backends.sql
+\i migrations/postgres/006_r2_usage.sql
+\i migrations/postgres/007_text_chunk_fingerprints.sql
+\i migrations/postgres/008_stage1_upload_and_image_indexes.sql
+\i migrations/postgres/009_stage2_chat_and_hot_indexes.sql
+\i migrations/postgres/010_stage3_bot_outbox_ordering.sql
+\i migrations/postgres/011_stage4c_halfvec_hnsw_indexes.sql
 
-"${admin_env[@]}" psql "${admin_args[@]}" --dbname "$PG_DATABASE" --quiet --set=ON_ERROR_STOP=1 \
-    -v db_name="$PG_DATABASE" -v app_role="$APP_ROLE" -v ai_role="$AI_ROLE" <<'SQL' >/dev/null
 SELECT format('GRANT CONNECT ON DATABASE %I TO %I, %I', :'db_name', :'app_role', :'ai_role');
 \gexec
 SELECT format('GRANT USAGE ON SCHEMA public TO %I', :'app_role');

@@ -132,7 +132,8 @@ Go、AI 和 MinIO 镜像的运行身份为 UID/GID `10001:10001`，运行日志�
 
 > 分阶段性能与激进资源优化计划（方案 A+）见 [低内存与性能深度优化设计](../design/low-memory-optimization.md) 与 [ADR-010](../adr/ADR-010-low-memory-performance-architecture.md)。当前 **Stage 0–4 与 Stage 5.1 真实 LLM 评测已完成**：
 > - `deploy/compose.low-memory.yaml` 默认使用平衡配置。PostgreSQL 使用 `shared_buffers=128MB`、`effective_cache_size=512MB`、`work_mem=4MB`、`maintenance_work_mem=64MB`、`max_connections=35`、`max_wal_size=384MB` 和 `wal_compression=lz4`。Redis 使用 `--maxmemory 128mb`、`volatile-lru` 和 AOF 重写。Go 应用使用 `GOMEMLIMIT=256MiB`、`SHAREO_DB_MAX_OPEN_CONNS=16`、`SHAREO_REDIS_POOL_SIZE=12`、`SHAREO_LOG_LEVEL=info` 和 `SHAREO_DISABLE_ACCESS_LOG=true`。AI 图像塔空闲卸载时间为 `SHAREO_AI_IMAGE_TOWER_IDLE_UNLOAD_SECONDS=300`。全部容器统一启用 `json-file` 日志轮转（`10m × 3`）。
-> - 对象清理改由 `upload_cleanup_tasks` 持久重试；Redis Streams 由后台执行消费组安全 `XTRIM MINID` 裁剪；会话未读计数、Bot outbox 终态索引与 `halfvec` HNSW 表达索引由 `009`–`011` 维护（`002`/`005` 已在检测到 `*_halfvec` 索引存在时跳过旧全精度 HNSW 重建，重复执行 `scripts/bootstrap_postgres.sh` 幂等安全）。
+> - 低内存部署为 Go 和 AI 各保留 30 秒停止宽限。Go 同时解码和缩放的源图合计最多 2400 万像素，等待期间取消请求会释放排队名额。该预算不限制进程 RSS，发布验收仍需记录并发上传、模型冷启动和同机可用内存。
+> - 对象清理改由 `upload_cleanup_tasks` 持久重试；Redis Streams 由后台执行消费组安全 `XTRIM MINID` 裁剪；会话未读计数、Bot outbox 终态索引与 `halfvec` HNSW 表达索引由 `009`–`011` 维护（`002`/`005` 已在检测到 `*_halfvec` 索引存在时跳过旧全精度 HNSW 重建）。
 > - 文本编码器按 Stage 5.1 真实 LLM 评测裁定**维持 FP32 `bge-small-zh-v1.5` 默认**；如需在极端内存受限环境试验混合精度动态 INT8 离线包，可在宿主机 `export` 环境执行 `scripts/quantize_text_encoder.py`（默认 `--preset mixed` 保留 `Attention` 为 FP32，亦支持 `conservative`/`full` 与 `--exclude-node-patterns`）并通过 `SHAREO_AI_TEXT_ARTIFACT_DIR` 挂载。
 > - Go 运行镜像已切换为内嵌静态资源的 `FROM scratch`（内置 `-healthcheck` 与可写 `/tmp`）；多实例水平扩展时须显式配置 `SHAREO_MULTI_NODE_PRESENCE=true`。
 
@@ -175,6 +176,8 @@ shareo_lowmem exec -T ai-service python -m app.commands.reconcile_index --apply
 
 低内存发布明确设置 `SHAREO_AUTH_L1_TTL_SEC=0`。验收时用同一会话验证 REST、WebSocket 以及登录到期后的拒绝访问。用测试帖检查 WebP 各尺寸、带 ETag 的 304 和撤帖后的 404。旧版返回的图片可能仍在客户端缓存一天。
 
+旧库升级前先在副本上验证备份还原与写入暂停时间。初始化脚本在建库后用一个事务执行角色变更、001–011 和授权，单次等锁超过 5 秒就回滚。新建的空库会保留。回填和索引构建期间可能一直持锁，应在维护窗口执行。
+
 仅更新应用且数据库结构兼容时，先保留上一版四层配置、镜像摘要、模型清单和环境文件引用，核对回退镜像在本机可用。沿用原项目名、数据卷和私有 R2 配置，仅对变更服务执行 `up -d --no-deps --no-build`。回退时切回上一版的四层配置与模型目录，对同一组服务重复操作，复查实际镜像、登录、图搜、Bot 和图片读取。不要启动初始化服务或切换到开发版 MinIO。
 
 2026-12-12 的 VPS 核对覆盖 `82c79cb`。五个服务的镜像匹配发布清单，图像后端为 `vit-int8-onnx`、搜图阈值为 `0.39`，文本编码器为 FP32 BGE。两份已挂载的模型清单哈希匹配。Go、AI 和私有 HTTPS 探针通过。浏览器 WebP 上传和缩略图、搜索、Bot、外部 LLM、R2 读写、负载下的内存峰值与搜索 P95 仍待业务验收。
@@ -209,6 +212,7 @@ shareo_r2 up --detach --build --wait
 ShareO 将 R2 请求和上传字节记在 PostgreSQL 中。每个端点和桶累计最多
 20,000 次 A 类请求、200,000 次 B 类请求、2 GB 上传数据，并限制同时打开的 R2 连接数。
 额度跨重启保留，达到上限或计数不可用时拒绝访问，删除与中止分片上传仍可用于清理。
+Go 日志中的 `R2 quota threshold` 按 A 类、B 类和上传字节分别报告 80%、95%、100% 档位和剩余额度。每个进程只报告新达到的最高档位，首次额度拒绝另记 `R2 quota rejected request`。计数包含已预留的失败请求，不随账期重置。
 保留该数据库及计数表，同一个桶只交给一个 ShareO 数据库控制。控制台、其他客户端和
 其他桶产生的用量须另行核对。
 

@@ -10,24 +10,24 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5"
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
 )
 
-type fakeQuotaExec struct {
+type fakeQuotaQuery struct {
 	calls atomic.Int64
 	reads atomic.Int64
 }
 
-func (f *fakeQuotaExec) Exec(_ context.Context, _ string, args ...any) (pgconn.CommandTag, error) {
+func (f *fakeQuotaQuery) QueryRow(_ context.Context, _ string, args ...any) pgx.Row {
 	f.calls.Add(1)
 	if len(args) >= 4 {
 		if r, ok := args[3].(int64); ok {
 			f.reads.Add(r)
 		}
 	}
-	return pgconn.NewCommandTag("INSERT 0 1"), nil
+	return quotaRow{}
 }
 
 func TestGetImageIssuesSingleGetAndSingleR2QuotaWrite(t *testing.T) {
@@ -55,7 +55,7 @@ func TestGetImageIssuesSingleGetAndSingleR2QuotaWrite(t *testing.T) {
 	defer server.Close()
 
 	endpoint := strings.TrimPrefix(server.URL, "https://")
-	quotaDB := &fakeQuotaExec{}
+	quotaDB := &fakeQuotaQuery{}
 	client, err := minio.New(endpoint, &minio.Options{
 		Creds:        credentials.NewStaticV4("ak", "sk", ""),
 		Secure:       true,

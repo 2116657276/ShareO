@@ -42,6 +42,7 @@ services:
       - --activedefrag
       - "yes"
   app:
+    stop_grace_period: 30s
     environment:
       SHAREO_AUTH_L1_TTL_SEC: "0"
       GOMEMLIMIT: ${SHAREO_GOMEMLIMIT:-256MiB}
@@ -51,6 +52,7 @@ services:
       SHAREO_LOG_LEVEL: ${SHAREO_LOG_LEVEL:-info}
       SHAREO_DISABLE_ACCESS_LOG: ${SHAREO_DISABLE_ACCESS_LOG:-true}
   ai-service:
+    stop_grace_period: 30s
     environment:
       SHAREO_AI_LOW_MEMORY: "true"
       SHAREO_AI_IMAGE_BACKEND: ${SHAREO_IMAGE_BACKEND:-rn50-onnx}

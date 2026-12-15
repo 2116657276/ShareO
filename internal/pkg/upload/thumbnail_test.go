@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
@@ -324,5 +325,27 @@ func TestProcessAndUploadCleansUpAttemptedVariantsWhenOriginalFails(t *testing.T
 	}
 	if !sawOrig || !sawMed || !sawThumb {
 		t.Fatalf("expected DELETE for original, medium, and thumb; got %v", deleted)
+	}
+}
+
+func TestDecodeBudgetCancellationAndRelease(t *testing.T) {
+	// A large image leaves room for a small one, but not another large one.
+	const large = 16_000_000
+	if !decodePixels.TryAcquire(large) {
+		t.Fatal("cannot reserve pixels")
+	}
+	defer decodePixels.Release(large)
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	if _, _, err := buildVariants(ctx, bytes.NewReader(nil), "image/png", large); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("queued decode: %v", err)
+	}
+	for i := 0; i < 2; i++ {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		_, _, err := buildVariants(ctx, bytes.NewReader(nil), "image/png", MaxImagePixels-large)
+		cancel()
+		if !errors.Is(err, ErrInvalidImage) {
+			t.Fatalf("failed decode leaked budget: %v", err)
+		}
 	}
 }

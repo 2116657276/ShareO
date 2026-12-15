@@ -8,12 +8,16 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5"
 )
 
-type quotaExecFunc func(context.Context, string, ...any) (pgconn.CommandTag, error)
+type quotaRow struct{ err error }
 
-func (f quotaExecFunc) Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
+func (r quotaRow) Scan(...any) error { return r.err }
+
+type quotaQueryFunc func(context.Context, string, ...any) pgx.Row
+
+func (f quotaQueryFunc) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
 	return f(ctx, sql, args...)
 }
 
@@ -25,16 +29,17 @@ func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
 
 func TestR2QuotaTransport(t *testing.T) {
 	for _, tc := range []struct {
-		name, method, path, rows string
-		writes, reads, bytes     int64
-		dbError, blocked         bool
+		name, method, path   string
+		exhausted            bool
+		writes, reads, bytes int64
+		dbError, blocked     bool
 	}{
-		{name: "write", method: "PUT", path: "/shareo/photo", rows: "INSERT 0 1", writes: 1, bytes: 4},
-		{name: "write at byte limit", method: "PUT", path: "/shareo/photo", rows: "INSERT 0 1", writes: 1, bytes: 2_000_000_000},
+		{name: "write", method: "PUT", path: "/shareo/photo", writes: 1, bytes: 4},
+		{name: "write at byte limit", method: "PUT", path: "/shareo/photo", writes: 1, bytes: 2_000_000_000},
 		{name: "single write over byte limit", method: "PUT", path: "/shareo/photo", bytes: 2_000_000_001, blocked: true},
-		{name: "read", method: "GET", path: "/shareo/photo", rows: "INSERT 0 1", reads: 1},
-		{name: "list", method: "GET", path: "/shareo/?list-type=2", rows: "INSERT 0 1", writes: 1},
-		{name: "exhausted", method: "HEAD", path: "/shareo/photo", rows: "INSERT 0 0", reads: 1, blocked: true},
+		{name: "read", method: "GET", path: "/shareo/photo", reads: 1},
+		{name: "list", method: "GET", path: "/shareo/?list-type=2", writes: 1},
+		{name: "exhausted", method: "HEAD", path: "/shareo/photo", exhausted: true, reads: 1, blocked: true},
 		{name: "database down", method: "GET", path: "/shareo/photo", reads: 1, dbError: true, blocked: true},
 		{name: "cleanup", method: "DELETE", path: "/shareo/photo"},
 		{name: "other bucket", method: "GET", path: "/shareoo/photo", blocked: true},
@@ -48,7 +53,7 @@ func TestR2QuotaTransport(t *testing.T) {
 					req.Body.Close()
 					return &http.Response{StatusCode: http.StatusOK}, nil
 				}),
-				db: quotaExecFunc(func(_ context.Context, _ string, args ...any) (pgconn.CommandTag, error) {
+				db: quotaQueryFunc(func(_ context.Context, _ string, args ...any) pgx.Row {
 					reservations++
 					if args[2] != tc.writes || args[3] != tc.reads || args[4] != tc.bytes {
 						t.Fatalf("unexpected charges: %v", args[2:5])
@@ -57,9 +62,12 @@ func TestR2QuotaTransport(t *testing.T) {
 						t.Fatalf("PostgreSQL byte limit = %v, want 2000000000", args[7])
 					}
 					if tc.dbError {
-						return pgconn.CommandTag{}, errors.New("database down")
+						return quotaRow{errors.New("database down")}
 					}
-					return pgconn.NewCommandTag(tc.rows), nil
+					if tc.exhausted {
+						return quotaRow{pgx.ErrNoRows}
+					}
+					return quotaRow{}
 				}),
 			}
 			req := httptest.NewRequest(tc.method, "https://"+transport.endpoint+tc.path, strings.NewReader("test"))
@@ -74,5 +82,18 @@ func TestR2QuotaTransport(t *testing.T) {
 				t.Fatalf("reservations=%d", reservations)
 			}
 		})
+	}
+}
+
+func TestQuotaWarningLevels(t *testing.T) {
+	var tr r2QuotaTransport
+	for _, tc := range []struct {
+		used int64
+		want int32
+	}{{79, 0}, {80, 80}, {94, 80}, {95, 95}, {81, 95}, {100, 100}} {
+		tr.warnQuota(2, tc.used, 100)
+		if got := tr.warned[2].Load(); got != tc.want || tr.warned[0].Load() != 0 || tr.warned[1].Load() != 0 {
+			t.Fatalf("used=%d level=%d want=%d", tc.used, got, tc.want)
+		}
 	}
 }
