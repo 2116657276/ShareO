@@ -1,6 +1,6 @@
 # ShareO 架构
 
-> 更新于 2026-12-09。部署与故障排查见 [运行手册](operations/runbook.md)，评测证据见 [Final Freeze 证据归档](evidence/final-freeze/README.md)，低内存分支的深度性能与资源优化路线见 [ADR-010](adr/ADR-010-low-memory-performance-architecture.md) 与 [低内存与性能深度优化设计](design/low-memory-optimization.md)。
+> 更新于 2026-12-26。部署与故障排查见 [运行手册](operations/runbook.md)，历史评测证据见 [Final Freeze 证据归档](evidence/final-freeze/README.md)，低内存与性能演进记录（原 `low-mem` 分支已合入 `main`）见 [ADR-010](adr/ADR-010-low-memory-performance-architecture.md) 与 [低内存与性能深度优化设计](design/low-memory-optimization.md)。
 
 ## 服务拓扑
 

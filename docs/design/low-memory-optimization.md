@@ -1,6 +1,6 @@
 # ShareO 低内存与性能深度优化设计（方案 A+）
 
-> 关联决策：[ADR-010](../adr/ADR-010-low-memory-performance-architecture.md) · 当前分支：`low-mem`（原基线 `991f1ae`）· 更新日期：2026-12-11
+> 历史演进归档 · 关联决策：[ADR-010](../adr/ADR-010-low-memory-performance-architecture.md) · 原开发分支 `low-mem`（基线 `991f1ae`）已合入 `main` · 更新日期：2026-12-26
 > 当前状态：**Stage 1–4 工程改造、三套 GitHub CI、Stage 5.1 BGE 单因子对照（裁定维持 FP32 默认）与 Stage 5.2 压测/剖析/并发 Bot/故障注入/干净提交三轮正式复评归档均已完成**；仅余环境依赖项（`sqlc` 零 diff 与 `playwright-cli` 浏览器冒烟，见 [第五节](#五stage-5-实测结论与下一步计划)）。
 > 所有性能、内存与磁盘收益均以同硬件、同配额实测对照为准；历史 `final-freeze` 证据仍作为原版基线归档，不混用口径。
 
